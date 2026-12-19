@@ -188,12 +188,18 @@ local TUTORIAL_KEYS = {
 }
 
 local function isTutorial(inst)
-    local ok, full = pcall(function() return inst:GetFullName() end)
-    if ok and full then
-        local f = string.lower(full)
-        for _, k in ipairs(TUTORIAL_KEYS) do
-            if string.find(f, k, 1, true) then return true end
+    local full
+    local ok = pcall(function()
+        if typeof(inst) == "Instance" then
+            full = inst:GetFullName()
+        else
+            full = tostring(inst)
         end
+    end)
+    if not ok or not full then return false end
+    local f = string.lower(full)
+    for _, k in ipairs(TUTORIAL_KEYS) do
+        if string.find(f, k, 1, true) then return true end
     end
     return false
 end
@@ -286,8 +292,24 @@ end
 -- ============================================================
 -- NAMECALL HOOK (luck spoof)
 -- ============================================================
+local SUMMON_KEYS = { "summon", "roll", "spin", "gacha", "pull", "wish", "banner" }
+
+local BLOCK_KEYS = {
+    "claim", "reward", "quest", "mission", "achiev", "checkin",
+    "gift", "code", "redeem", "equip", "tutorial", "onboarding",
+    "stageclear", "checkpoint",
+}
+
+local lastSummonArgs = {}
 local oldNamecall = nil
 local namecallLive = false
+
+local function hasKeyIn(lowerName, keys)
+    for _, k in ipairs(keys) do
+        if string.find(lowerName, k, 1, true) then return k end
+    end
+    return nil
+end
 
 local function installNamecall()
     if not hookmetamethod_ or not getnamecallmethod_ then return end
@@ -295,14 +317,31 @@ local function installNamecall()
     local ok = pcall(function()
         oldNamecall = hookmetamethod_(game, "__namecall", newcclosure(function(self, ...)
             local method = getnamecallmethod_()
+            local args = { ... }
             local callerOk = checkcaller_ and checkcaller_() or false
 
-            if not callerOk and (method == "FireServer" or method == "InvokeServer") then
-                if isRemote(self) and not isTutorial(self) and luckActiveFor(self.Name) then
-                    local args = { ... }
-                    if #args > 0 then
-                        local spoofed = spoofArgs(args)
-                        return oldNamecall(self, table.unpack(spoofed))
+            -- only FireServer, never InvokeServer (yielding breaks the hook)
+            if not callerOk and method == "FireServer" and typeof(self) == "Instance" then
+                local okName, nm = pcall(function() return self.Name end)
+                if okName and nm then
+                    local lower = string.lower(nm)
+                    local blocked = hasKeyIn(lower, BLOCK_KEYS) ~= nil
+
+                    if not blocked and not isTutorial(self) then
+                        -- record real summon args so Auto Summon can replay them
+                        if hasKeyIn(lower, SUMMON_KEYS) then
+                            local copy = {}
+                            for i = 1, #args do copy[i] = args[i] end
+                            lastSummonArgs[nm] = copy
+                        end
+
+                        if luckActiveFor(nm) then
+                            local okS, spoofed = pcall(spoofArgs, args)
+                            if okS and spoofed then
+                                local okCall, a, b2, c, d, e, f, g = pcall(oldNamecall, self, table.unpack(spoofed))
+                                if okCall then return a, b2, c, d, e, f, g end
+                            end
+                        end
                     end
                 end
             end
@@ -327,22 +366,16 @@ end
 local BANNERS = { "Normal", "Gold", "Diamond" }
 
 local function fireSummon(count, banner)
-    local remote = findRemote({ "summon", "roll", "spin", "gacha", "pull", "wish", "banner" }, CONFIG.summonRemoteName)
+    local remote = findRemote(SUMMON_KEYS, CONFIG.summonRemoteName)
     if not remote or not remote.Parent then return false end
 
-    local ok = pcall(function()
-        if CONFIG.summonArgMode == "banner_count" then
-            if remote:IsA("RemoteFunction") then remote:InvokeServer(banner, count)
-            else remote:FireServer(banner, count) end
-        elseif CONFIG.summonArgMode == "table" then
-            if remote:IsA("RemoteFunction") then remote:InvokeServer({ amount = count, banner = banner })
-            else remote:FireServer({ amount = count, banner = banner }) end
-        else
-            if remote:IsA("RemoteFunction") then remote:InvokeServer(count, banner)
-            else remote:FireServer(count, banner) end
-        end
-    end)
+    -- replay the exact args from your last manual summon; never send guessed args
+    local recorded = lastSummonArgs[remote.Name]
+    if not recorded then return false end
 
+    local ok = pcall(function()
+        remote:FireServer(table.unpack(recorded))
+    end)
     return ok
 end
 
@@ -875,49 +908,56 @@ local function selectCategory(id)
     end
     for cid, btn in pairs(navButtons) do
         local active = (cid == id)
-        pcall(function()
-            TweenService:Create(btn, TweenInfo.new(0.15), {
-                BackgroundColor3 = active and C.raised or C.panel,
-            }):Play()
-            TweenService:Create(btn.bar, TweenInfo.new(0.15), {
-                BackgroundTransparency = active and 0 or 1,
-            }):Play()
-            btn.TextColor3 = active and C.cyan or C.sub
-        end)
+        btn.BackgroundColor3 = active and C.raised or C.panel
+        btn.TextColor3 = active and C.cyan or C.sub
+        if btn.bar then
+            btn.bar.BackgroundTransparency = active and 0 or 1
+        end
     end
 end
 
 for _, cat in ipairs(CATEGORIES) do
-    pcall(function()
-        local b = new("TextButton", {
-            Size = UDim2.new(1, 0, 0, 36),
-            BackgroundColor3 = C.panel,
-            BorderSizePixel = 0,
-            AutoButtonColor = false,
-            Font = Enum.Font.GothamBold,
-            Text = cat.label,
-            TextColor3 = C.sub,
-            TextSize = 10,
-            TextWrapped = true,
-            LayoutOrder = nextOrder(),
-        }, sidebar)
-        corner(b, 9)
-        stroke(b, C.stroke, 1)
+    local b = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, 36),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Active = true,
+        Selectable = true,
+        Font = Enum.Font.GothamBold,
+        Text = cat.label,
+        TextColor3 = C.sub,
+        TextSize = 10,
+        TextWrapped = true,
+        ZIndex = 5,
+        LayoutOrder = nextOrder(),
+    }, sidebar)
+    corner(b, 9)
+    stroke(b, C.stroke, 1)
 
-        b.bar = new("Frame", {
-            Size = UDim2.new(0, 3, 0, 22),
-            Position = UDim2.new(0, 0, 0.5, -11),
-            BackgroundColor3 = C.cyan,
-            BorderSizePixel = 0,
-            BackgroundTransparency = 1,
-        }, b)
-        corner(b.bar, 2)
+    local bar = new("Frame", {
+        Size = UDim2.new(0, 3, 0, 22),
+        Position = UDim2.new(0, 0, 0.5, -11),
+        BackgroundColor3 = C.cyan,
+        BorderSizePixel = 0,
+        BackgroundTransparency = 1,
+        ZIndex = 6,
+    }, b)
+    corner(bar, 2)
+    b.bar = bar
 
-        b.MouseButton1Click:Connect(function()
-            selectCategory(cat.id)
-        end)
-        navButtons[cat.id] = b
-    end)
+    local fired = false
+    local function activate()
+        if fired then return end
+        fired = true
+        pcall(selectCategory, cat.id)
+        task.delay(0.1, function() fired = false end)
+    end
+
+    b.Activated:Connect(activate)
+    b.MouseButton1Click:Connect(activate)
+
+    navButtons[cat.id] = b
 end
 
 selectCategory("teams")
@@ -1051,6 +1091,8 @@ end
 -- DRAG
 -- ============================================================
 do
+    local orbPos = nil      -- last dragged orb position (screen space)
+    local mainMoved = false -- panel moved since last minimize
     local dragging, dragStart, startMain, startShadow = false, nil, nil, nil
 
     topbar.InputBegan:Connect(function(input)
@@ -1070,8 +1112,8 @@ do
         if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
             or input.UserInputType == Enum.UserInputType.Touch) then
             local delta = input.Position - dragStart
-            main.Position = UDim2.new(startMain.X.Scale, startMain.X.Offset + delta.X, startMain.Y.Scale, startMain.Y.Offset + delta.Y)
-            shadow.Position = UDim2.new(startShadow.X.Scale, startShadow.X.Offset + delta.X, startShadow.Y.Scale, startShadow.Y.Offset + delta.Y)
+            main.Position = UDim2.new(startMain.X.Scale, startMain.X.Offset + delta.X, startMain.Y.Scale, startMain.Y.Offset + delta.Y, mainMoved = true)
+            shadow.Position = UDim2.new(startShadow.X.Scale, startShadow.X.Offset + delta.X, startShadow.Y.Scale, startShadow.Y.Offset + delta.Y, mainMoved = true)
         end
     end)
 end
@@ -1152,11 +1194,16 @@ local function setMinimized(v)
     orbGlow.Visible = v
 
     if v then
-        local abs = main.AbsolutePosition
-        orb.Position = UDim2.new(
-            0, math.clamp(abs.X + UI_W - ORB, 4, vp.X - ORB - 4),
-            0, math.clamp(abs.Y, 4, vp.Y - ORB - 4)
-        )
+        if (not orbPos) or mainMoved then
+            local abs = main.AbsolutePosition
+            orbPos = Vector2.new(
+                math.clamp(abs.X + UI_W - ORB, 4, vp.X - ORB - 4),
+                math.clamp(abs.Y, 4, vp.Y - ORB - 4)
+            )
+            mainMoved = false
+        end
+
+        orb.Position = UDim2.new(0, orbPos.X, 0, orbPos.Y)
         orb.Size = UDim2.new(0, 0, 0, 0)
         TweenService:Create(orb, TweenInfo.new(0.16, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
             Size = UDim2.new(0, ORB, 0, ORB),
@@ -1203,7 +1250,7 @@ do
             or input.UserInputType == Enum.UserInputType.Touch) then
             local delta = input.Position - dragStart
             moved = math.abs(delta.X) + math.abs(delta.Y)
-            orb.Position = UDim2.new(
+            orb.Position = UDim2.new(orbPos = Vector2.new(orb.Position.X.Offset, orb.Position.Y.Offset)
                 0, math.clamp(startPos.X.Offset + delta.X, 4, vp.X - ORB - 4),
                 0, math.clamp(startPos.Y.Offset + delta.Y, 4, vp.Y - ORB - 4)
             )
