@@ -1,7 +1,7 @@
 --[[
     HPX · Anime Pixel Legends
     Delta Executor (Android) · deep canvas + cyan accents
-    -- olliE bench build · v1.0
+    -- olliE bench build · v1.1
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -84,6 +84,42 @@ local function stroke(parent, col, th)
         Thickness = th or 1,
         ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
     }, parent)
+end
+
+-- reliable tap: touch-down on Android + every other event, debounced
+local function onTap(button, fn)
+    local cooling = false
+    local function fire()
+        if cooling then return end
+        cooling = true
+        pcall(fn)
+        task.delay(0.18, function() cooling = false end)
+    end
+
+    button.InputBegan:Connect(function(input)
+        local t = input.UserInputType
+        if t == Enum.UserInputType.Touch
+            or t == Enum.UserInputType.MouseButton1
+            or t == Enum.UserInputType.MouseMovement then
+            fire()
+        end
+    end)
+    pcall(function() button.Activated:Connect(fire) end)
+    pcall(function() button.MouseButton1Click:Connect(fire) end)
+
+    return fire
+end
+
+-- true when the touch landed on a control (walk up the tree)
+local function isControl(target, stopAt)
+    local t = target
+    local guard = 0
+    while t and t ~= stopAt and guard < 24 do
+        guard = guard + 1
+        if t:IsA("GuiButton") then return true end
+        t = t.Parent
+    end
+    return false
 end
 
 -- ============================================================
@@ -508,6 +544,7 @@ do
         ResetOnSpawn = false,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
         IgnoreGuiInset = true,
+        DisplayOrder = 100,
     }, parent)
 end
 
@@ -517,6 +554,7 @@ local shadow = new("Frame", {
     BackgroundColor3 = C.cyan,
     BackgroundTransparency = 0.86,
     BorderSizePixel = 0,
+    ZIndex = 1,
 }, gui)
 corner(shadow, 16)
 
@@ -525,6 +563,7 @@ local main = new("Frame", {
     Position = BASE_POS,
     BackgroundColor3 = C.canvas,
     BorderSizePixel = 0,
+    ZIndex = 2,
 }, gui)
 corner(main, 14)
 stroke(main, C.stroke, 1)
@@ -533,6 +572,7 @@ local topbar = new("Frame", {
     Size = UDim2.new(1, 0, 0, 42),
     BackgroundColor3 = C.panel,
     BorderSizePixel = 0,
+    ZIndex = 6,
 }, main)
 corner(topbar, 14)
 
@@ -541,6 +581,7 @@ new("Frame", {
     Position = UDim2.new(0, 0, 1, -22),
     BackgroundColor3 = C.panel,
     BorderSizePixel = 0,
+    ZIndex = 1,
 }, topbar)
 
 new("Frame", {
@@ -548,6 +589,7 @@ new("Frame", {
     Position = UDim2.new(0, 12, 0, 8),
     BackgroundColor3 = C.cyan,
     BorderSizePixel = 0,
+    ZIndex = 2,
 }, topbar)
 
 new("TextLabel", {
@@ -559,6 +601,7 @@ new("TextLabel", {
     TextColor3 = C.cyan,
     TextSize = 15,
     TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 2,
 }, topbar)
 
 new("TextLabel", {
@@ -570,37 +613,42 @@ new("TextLabel", {
     TextColor3 = C.sub,
     TextSize = 9,
     TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 2,
 }, topbar)
 
 local function barButton(xoff, label, cb)
     local b = new("TextButton", {
         Position = UDim2.new(1, xoff, 0, 10),
-        Size = UDim2.new(0, 22, 0, 22),
+        Size = UDim2.new(0, 26, 0, 26),
         BackgroundColor3 = C.panel2,
         BorderSizePixel = 0,
         AutoButtonColor = false,
+        Active = true,
+        Selectable = true,
         Font = Enum.Font.GothamBold,
         Text = label,
         TextColor3 = C.text,
         TextSize = 14,
-        ZIndex = 3,
+        ZIndex = 20,
     }, topbar)
-    corner(b, 7)
+    corner(b, 8)
     stroke(b, C.stroke, 1)
+
     b.MouseEnter:Connect(function()
         TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = C.raised }):Play()
     end)
     b.MouseLeave:Connect(function()
         TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = C.panel2 }):Play()
     end)
-    b.MouseButton1Click:Connect(cb)
+
+    onTap(b, cb)
     return b
 end
 
 local minimized = false
-local toggleMinimize, closeAll
+local setMinimized, toggleMinimize, closeAll
 
-local minBtn = barButton(-62, "-", function()
+local minBtn = barButton(-64, "-", function()
     if toggleMinimize then toggleMinimize() end
 end)
 
@@ -617,12 +665,14 @@ local body = new("Frame", {
     Size = UDim2.new(1, 0, 1, -42),
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
+    ZIndex = 2,
 }, main)
 
 local sidebar = new("Frame", {
     Size = UDim2.new(0, 94, 1, 0),
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
+    ZIndex = 4,
 }, body)
 new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
 new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 8) }, sidebar)
@@ -635,8 +685,10 @@ local content = new("ScrollingFrame", {
     ScrollBarThickness = 3,
     ScrollBarImageColor3 = C.cyan,
     CanvasSize = UDim2.new(0, 0, 0, 0),
-    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+<｜begin▁of▁sentence｜># ---
+AutomaticCanvasSize = Enum.AutomaticSize.Y,
     ScrollingDirection = Enum.ScrollingDirection.Y,
+    ZIndex = 1,
 }, body)
 
 -- ============================================================
@@ -719,6 +771,8 @@ local function toggleRow(parent, label, sublabel, initial, onChange)
         Size = UDim2.new(1, 0, 1, 0),
         BackgroundTransparency = 1,
         Text = "",
+        Active = true,
+        ZIndex = 5,
     }, row)
 
     local value = initial and true or false
@@ -738,7 +792,7 @@ local function toggleRow(parent, label, sublabel, initial, onChange)
         if not silent and onChange then onChange(v) end
     end
 
-    hit.MouseButton1Click:Connect(function() set(not value) end)
+    onTap(hit, function() set(not value) end)
     if value then paint(true) end
 
     return { set = set, value = function() return value end, row = row }
@@ -764,6 +818,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         Size = UDim2.new(1, 0, 0, ROW_H),
         BackgroundTransparency = 1,
         Text = "",
+        Active = true,
         ZIndex = 2,
     }, box)
 
@@ -831,6 +886,7 @@ local function dropdownRow(parent, label, options, index, onChange)
             BackgroundColor3 = C.panel2,
             BorderSizePixel = 0,
             AutoButtonColor = false,
+            Active = true,
             Font = Enum.Font.Gotham,
             Text = "   " .. tostring(opt),
             TextColor3 = C.text,
@@ -845,7 +901,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         b.MouseLeave:Connect(function()
             TweenService:Create(b, TweenInfo.new(0.1), { BackgroundColor3 = C.panel2 }):Play()
         end)
-        b.MouseButton1Click:Connect(function()
+        onTap(b, function()
             cur = i
             valueLbl.Text = tostring(opt)
             collapse()
@@ -854,7 +910,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         optionButtons[i] = b
     end
 
-    head.MouseButton1Click:Connect(function()
+    onTap(head, function()
         if open then collapse() else expand() end
     end)
 
@@ -903,22 +959,30 @@ local navButtons = {}
 
 local function selectCategory(id)
     State.category = id
+
     for cid, page in pairs(pages) do
-        page.Visible = (cid == id)
+        if page and page.Parent then
+            pcall(function() page.Visible = (cid == id) end)
+        end
     end
+
     for cid, btn in pairs(navButtons) do
-        local active = (cid == id)
-        btn.BackgroundColor3 = active and C.raised or C.panel
-        btn.TextColor3 = active and C.cyan or C.sub
-        if btn.bar then
-            btn.bar.BackgroundTransparency = active and 0 or 1
+        if btn and btn.Parent then
+            local active = (cid == id)
+            pcall(function()
+                btn.BackgroundColor3 = active and C.raised or C.panel
+                btn.TextColor3 = active and C.cyan or C.sub
+                if btn.bar then
+                    btn.bar.BackgroundTransparency = active and 0 or 1
+                end
+            end)
         end
     end
 end
 
 for _, cat in ipairs(CATEGORIES) do
     local b = new("TextButton", {
-        Size = UDim2.new(1, 0, 0, 36),
+        Size = UDim2.new(1, 0, 0, 38),
         BackgroundColor3 = C.panel,
         BorderSizePixel = 0,
         AutoButtonColor = false,
@@ -929,38 +993,27 @@ for _, cat in ipairs(CATEGORIES) do
         TextColor3 = C.sub,
         TextSize = 10,
         TextWrapped = true,
-        ZIndex = 5,
+        ZIndex = 10,
         LayoutOrder = nextOrder(),
     }, sidebar)
     corner(b, 9)
     stroke(b, C.stroke, 1)
 
     local bar = new("Frame", {
-        Size = UDim2.new(0, 3, 0, 22),
-        Position = UDim2.new(0, 0, 0.5, -11),
+        Size = UDim2.new(0, 3, 0, 24),
+        Position = UDim2.new(0, 0, 0.5, -12),
         BackgroundColor3 = C.cyan,
         BorderSizePixel = 0,
         BackgroundTransparency = 1,
-        ZIndex = 6,
+        ZIndex = 11,
     }, b)
     corner(bar, 2)
     b.bar = bar
 
-    local fired = false
-    local function activate()
-        if fired then return end
-        fired = true
-        pcall(selectCategory, cat.id)
-        task.delay(0.1, function() fired = false end)
-    end
-
-    b.Activated:Connect(activate)
-    b.MouseButton1Click:Connect(activate)
+    onTap(b, function() selectCategory(cat.id) end)
 
     navButtons[cat.id] = b
 end
-
-selectCategory("teams")
 
 -- ============================================================
 -- PAGE · TEAMS
@@ -1094,38 +1147,49 @@ local orbPos = nil      -- last dragged orb position (screen space)
 local mainMoved = false -- panel moved since last minimize
 
 -- ============================================================
--- DRAG
+-- DRAG (topbar) — never steals taps aimed at controls
 -- ============================================================
 do
     local dragging, dragStart, startMain, startShadow = false, nil, nil, nil
 
     topbar.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragStart = input.Position
-            startMain = main.Position
-            startShadow = shadow.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then dragging = false end
-            end)
+        local t = input.UserInputType
+        if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then
+            return
         end
+        -- do not start a drag when the touch landed on a button
+        if input.Target and isControl(input.Target, topbar) then return end
+
+        dragging = true
+        dragStart = input.Position
+        startMain = main.Position
+        startShadow = shadow.Position
+
+        local conn
+        conn = input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End
+                or input.UserInputState == Enum.UserInputState.Cancel then
+                dragging = false
+                if conn then conn:Disconnect() end
+            end
+        end)
     end)
 
     UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
-            local delta = input.Position - dragStart
-            main.Position = UDim2.new(
-                startMain.X.Scale, startMain.X.Offset + delta.X,
-                startMain.Y.Scale, startMain.Y.Offset + delta.Y
-            )
-            shadow.Position = UDim2.new(
-                startShadow.X.Scale, startShadow.X.Offset + delta.X,
-                startShadow.Y.Scale, startShadow.Y.Offset + delta.Y
-            )
-            mainMoved = true
-        end
+        if not dragging then return end
+        local t = input.UserInputType
+        if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
+
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(
+            startMain.X.Scale, startMain.X.Offset + delta.X,
+            startMain.Y.Scale, startMain.Y.Offset + delta.Y
+        )
+        shadow.Position = UDim2.new(
+            startShadow.X.Scale, startShadow.X.Offset + delta.X,
+            startShadow.Y.Scale, startShadow.Y.Offset + delta.Y
+        )
+        mainMoved = true
     end)
 end
 
@@ -1140,9 +1204,10 @@ local orb = new("TextButton", {
     BackgroundColor3 = C.canvas,
     BorderSizePixel = 0,
     AutoButtonColor = false,
+    Active = true,
     Text = "",
     Visible = false,
-    ZIndex = 10,
+    ZIndex = 30,
     ClipsDescendants = true,
 }, gui)
 corner(orb, ORB / 2)
@@ -1155,7 +1220,7 @@ local orbGlow = new("Frame", {
     BackgroundTransparency = 0.84,
     BorderSizePixel = 0,
     Visible = false,
-    ZIndex = 9,
+    ZIndex = 29,
 }, orb)
 corner(orbGlow, (ORB + 12) / 2)
 
@@ -1172,6 +1237,7 @@ for _, spec in ipairs({
         BackgroundTransparency = 0.82,
         BorderSizePixel = 0,
         Rotation = spec.rot,
+        ZIndex = 1,
     }, orb)
 end
 
@@ -1196,7 +1262,7 @@ new("Frame", {
 -- ============================================================
 -- MINIMIZE / CLOSE
 -- ============================================================
-local function setMinimized(v)
+setMinimized = function(v)
     minimized = v
     main.Visible = not v
     shadow.Visible = not v
@@ -1222,7 +1288,7 @@ local function setMinimized(v)
 end
 
 toggleMinimize = function()
-    setMinimized(not minimized)
+    if setMinimized then setMinimized(not minimized) end
 end
 
 closeAll = function()
@@ -1231,8 +1297,8 @@ closeAll = function()
     State.gears.auto = false
     State.pets.auto = false
     running = false
-    removeNamecall()
-    gui:Destroy()
+    pcall(removeNamecall)
+    if gui then gui:Destroy() end
 end
 
 -- orb drag + tap
@@ -1240,32 +1306,40 @@ do
     local dragging, dragStart, startPos, moved = false, nil, nil, 0
 
     orb.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            moved = 0
-            dragStart = input.Position
-            startPos = orb.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                    if moved < 8 then setMinimized(false) end
-                end
-            end)
+        local t = input.UserInputType
+        if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then
+            return
         end
+        dragging = true
+        moved = 0
+        dragStart = input.Position
+        startPos = orb.Position
+
+        local conn
+        conn = input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End
+                or input.UserInputState == Enum.UserInputState.Cancel then
+                dragging = false
+                if conn then conn:Disconnect() end
+                if moved < 10 then
+                    if setMinimized then setMinimized(false) end
+                end
+            end
+        end)
     end)
 
     UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
-            local delta = input.Position - dragStart
-            moved = math.abs(delta.X) + math.abs(delta.Y)
-            local nx = math.clamp(startPos.X.Offset + delta.X, 4, vp.X - ORB - 4)
-            local ny = math.clamp(startPos.Y.Offset + delta.Y, 4, vp.Y - ORB - 4)
-            orb.Position = UDim2.new(0, nx, 0, ny)
-            orbPos = Vector2.new(nx, ny)
-            mainMoved = false
-        end
+        if not dragging then return end
+        local t = input.UserInputType
+        if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
+
+        local delta = input.Position - dragStart
+        moved = math.abs(delta.X) + math.abs(delta.Y)
+        local nx = math.clamp(startPos.X.Offset + delta.X, 4, vp.X - ORB - 4)
+        local ny = math.clamp(startPos.Y.Offset + delta.Y, 4, vp.Y - ORB - 4)
+        orb.Position = UDim2.new(0, nx, 0, ny)
+        orbPos = Vector2.new(nx, ny)
+        mainMoved = false
     end)
 end
 
@@ -1303,4 +1377,8 @@ pcall(installNamecall)
 pcall(function()
     UI.summonCount.set(1, true)
     UI.summonBanner.set(1, true)
+end)
+
+pcall(function()
+    selectCategory("teams")
 end)
