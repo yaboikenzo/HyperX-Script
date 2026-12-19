@@ -66,7 +66,10 @@ local C = {
 -- ============================================================
 local function new(class, props, parent)
     local inst = Instance.new(class)
-    for k, v in pairs(props) do inst[k] = v end
+    for k, v in pairs(props) do
+        local ok = pcall(function() inst[k] = v end)
+        if not ok then warn("[HPX] skipped prop:", class, k) end
+    end
     if parent then inst.Parent = parent end
     return inst
 end
@@ -561,8 +564,16 @@ local function barButton(xoff, label, cb)
     return b
 end
 
-local minBtn = barButton(-62, "–", function() end)
-local closeBtn = barButton(-34, "×", function() end)
+local minimized = false
+local toggleMinimize, closeAll
+
+local minBtn = barButton(-62, "–", function()
+    if toggleMinimize then toggleMinimize() end
+end)
+
+local closeBtn = barButton(-34, "×", function()
+    if closeAll then closeAll() end
+end)
 closeBtn.TextColor3 = C.warn
 
 -- ============================================================
@@ -864,53 +875,52 @@ local function selectCategory(id)
     end
     for cid, btn in pairs(navButtons) do
         local active = (cid == id)
-        TweenService:Create(btn, TweenInfo.new(0.15), {
-            BackgroundColor3 = active and C.raised or C.panel,
-        }):Play()
-        TweenService:Create(btn.bar, TweenInfo.new(0.15), {
-            BackgroundTransparency = active and 0 or 1,
-        }):Play()
-        btn.lbl.TextColor3 = active and C.cyan or C.sub
+        pcall(function()
+            TweenService:Create(btn, TweenInfo.new(0.15), {
+                BackgroundColor3 = active and C.raised or C.panel,
+            }):Play()
+            TweenService:Create(btn.bar, TweenInfo.new(0.15), {
+                BackgroundTransparency = active and 0 or 1,
+            }):Play()
+            btn.TextColor3 = active and C.cyan or C.sub
+        end)
     end
 end
 
 for _, cat in ipairs(CATEGORIES) do
-    local b = new("TextButton", {
-        Size = UDim2.new(1, 0, 0, 36),
-        BackgroundColor3 = C.panel,
-        BorderSizePixel = 0,
-        AutoButtonColor = false,
-        Text = "",
-        LayoutOrder = nextOrder(),
-    }, sidebar)
-    corner(b, 9)
-    stroke(b, C.stroke, 1)
+    pcall(function()
+        local b = new("TextButton", {
+            Size = UDim2.new(1, 0, 0, 36),
+            BackgroundColor3 = C.panel,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Font = Enum.Font.GothamBold,
+            Text = cat.label,
+            TextColor3 = C.sub,
+            TextSize = 10,
+            TextWrapped = true,
+            LayoutOrder = nextOrder(),
+        }, sidebar)
+        corner(b, 9)
+        stroke(b, C.stroke, 1)
 
-    b.bar = new("Frame", {
-        Size = UDim2.new(0, 3, 0, 22),
-        Position = UDim2.new(0, 0, 0.5, -11),
-        BackgroundColor3 = C.cyan,
-        BorderSizePixel = 0,
-        BackgroundTransparency = 1,
-    }, b)
-    corner(b.bar, 2)
+        b.bar = new("Frame", {
+            Size = UDim2.new(0, 3, 0, 22),
+            Position = UDim2.new(0, 0, 0.5, -11),
+            BackgroundColor3 = C.cyan,
+            BorderSizePixel = 0,
+            BackgroundTransparency = 1,
+        }, b)
+        corner(b.bar, 2)
 
-    b.lbl = new("TextLabel", {
-        BackgroundTransparency = 1,
-        Position = UDim2.new(0, 8, 0, 0),
-        Size = UDim2.new(1, -10, 1, 0),
-        Font = Enum.Font.GothamMedium,
-        Text = cat.label,
-        TextColor3 = C.sub,
-        TextSize = 10,
-        TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Center,
-        TextYAlignment = Enum.TextYAlignment.Center,
-    }, b)
-
-    b.MouseButton1Click:Connect(function() selectCategory(cat.id) end)
-    navButtons[cat.id] = b
+        b.MouseButton1Click:Connect(function()
+            selectCategory(cat.id)
+        end)
+        navButtons[cat.id] = b
+    end)
 end
+
+selectCategory("teams")
 
 -- ============================================================
 -- PAGE · TEAMS
@@ -1133,7 +1143,6 @@ new("Frame", {
 -- ============================================================
 -- MINIMIZE / CLOSE
 -- ============================================================
-local minimized = false
 
 local function setMinimized(v)
     minimized = v
@@ -1155,11 +1164,11 @@ local function setMinimized(v)
     end
 end
 
-minBtn.MouseButton1Click:Connect(function()
+toggleMinimize = function()
     setMinimized(not minimized)
-end)
+end
 
-closeBtn.MouseButton1Click:Connect(function()
+closeAll = function()
     State.teams.auto = false
     State.summon.auto = false
     State.gears.auto = false
@@ -1167,7 +1176,7 @@ closeBtn.MouseButton1Click:Connect(function()
     running = false
     removeNamecall()
     gui:Destroy()
-end)
+end
 
 -- orb drag + tap
 do
@@ -1231,8 +1240,9 @@ end)
 -- ============================================================
 -- BOOT
 -- ============================================================
-installNamecall()
-selectCategory("teams")
+pcall(installNamecall)
 
-UI.summonCount.set(1, true)
-UI.summonBanner.set(1, true)
+pcall(function()
+    UI.summonCount.set(1, true)
+    UI.summonBanner.set(1, true)
+end)
