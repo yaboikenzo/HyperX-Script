@@ -110,6 +110,7 @@ local State = {
 
 local running = true
 local UI = {}
+local gui            -- declared early: used by Anti-AFK + automation loops
 
 -- ============================================================
 -- RARITY TABLE (used by luck cap checks)
@@ -489,7 +490,6 @@ local BASE_POS = UDim2.new(0.5, -math.floor(UI_W / 2), 0.5, -math.floor(UI_H / 2
 -- ============================================================
 -- UI BUILD
 -- ============================================================
-local gui
 do
     local parent
     local ok = pcall(function()
@@ -600,11 +600,11 @@ end
 local minimized = false
 local toggleMinimize, closeAll
 
-local minBtn = barButton(-62, "–", function()
+local minBtn = barButton(-62, "-", function()
     if toggleMinimize then toggleMinimize() end
 end)
 
-local closeBtn = barButton(-34, "×", function()
+local closeBtn = barButton(-34, "x", function()
     if closeAll then closeAll() end
 end)
 closeBtn.TextColor3 = C.warn
@@ -794,7 +794,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         Position = UDim2.new(1, -24, 0, 0),
         Size = UDim2.new(0, 16, 0, ROW_H),
         Font = Enum.Font.GothamBold,
-        Text = "▾",
+        Text = "v",
         TextColor3 = C.sub,
         TextSize = 12,
     }, box)
@@ -813,7 +813,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         TweenService:Create(box, TweenInfo.new(0.16, Enum.EasingStyle.Quad), {
             Size = UDim2.new(1, 0, 0, ROW_H),
         }):Play()
-        arrow.Text = "▾"
+        arrow.Text = "v"
     end
 
     local function expand()
@@ -821,7 +821,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         TweenService:Create(box, TweenInfo.new(0.16, Enum.EasingStyle.Quad), {
             Size = UDim2.new(1, 0, 0, ROW_H + #options * OPT_H),
         }):Play()
-        arrow.Text = "▴"
+        arrow.Text = "^"
     end
 
     for i, opt in ipairs(options) do
@@ -1047,7 +1047,7 @@ do
         Size = UDim2.new(1, 0, 0, 30),
         BackgroundTransparency = 1,
         Font = Enum.Font.Gotham,
-        Text = "Role Matched pairs gears to each fighter's role — DPS to attackers, Defense to tanks, Support to healers.",
+        Text = "Role Matched pairs gears to each fighter's role - DPS to attackers, Defense to tanks, Support to healers.",
         TextColor3 = C.sub,
         TextSize = 9,
         TextWrapped = true,
@@ -1088,11 +1088,15 @@ do
 end
 
 -- ============================================================
+-- DRAG STATE (shared with setMinimized)
+-- ============================================================
+local orbPos = nil      -- last dragged orb position (screen space)
+local mainMoved = false -- panel moved since last minimize
+
+-- ============================================================
 -- DRAG
 -- ============================================================
 do
-    local orbPos = nil      -- last dragged orb position (screen space)
-    local mainMoved = false -- panel moved since last minimize
     local dragging, dragStart, startMain, startShadow = false, nil, nil, nil
 
     topbar.InputBegan:Connect(function(input)
@@ -1112,8 +1116,15 @@ do
         if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
             or input.UserInputType == Enum.UserInputType.Touch) then
             local delta = input.Position - dragStart
-            main.Position = UDim2.new(startMain.X.Scale, startMain.X.Offset + delta.X, startMain.Y.Scale, startMain.Y.Offset + delta.Y, mainMoved = true)
-            shadow.Position = UDim2.new(startShadow.X.Scale, startShadow.X.Offset + delta.X, startShadow.Y.Scale, startShadow.Y.Offset + delta.Y, mainMoved = true)
+            main.Position = UDim2.new(
+                startMain.X.Scale, startMain.X.Offset + delta.X,
+                startMain.Y.Scale, startMain.Y.Offset + delta.Y
+            )
+            shadow.Position = UDim2.new(
+                startShadow.X.Scale, startShadow.X.Offset + delta.X,
+                startShadow.Y.Scale, startShadow.Y.Offset + delta.Y
+            )
+            mainMoved = true
         end
     end)
 end
@@ -1185,7 +1196,6 @@ new("Frame", {
 -- ============================================================
 -- MINIMIZE / CLOSE
 -- ============================================================
-
 local function setMinimized(v)
     minimized = v
     main.Visible = not v
@@ -1250,10 +1260,11 @@ do
             or input.UserInputType == Enum.UserInputType.Touch) then
             local delta = input.Position - dragStart
             moved = math.abs(delta.X) + math.abs(delta.Y)
-            orb.Position = UDim2.new(orbPos = Vector2.new(orb.Position.X.Offset, orb.Position.Y.Offset)
-                0, math.clamp(startPos.X.Offset + delta.X, 4, vp.X - ORB - 4),
-                0, math.clamp(startPos.Y.Offset + delta.Y, 4, vp.Y - ORB - 4)
-            )
+            local nx = math.clamp(startPos.X.Offset + delta.X, 4, vp.X - ORB - 4)
+            local ny = math.clamp(startPos.Y.Offset + delta.Y, 4, vp.Y - ORB - 4)
+            orb.Position = UDim2.new(0, nx, 0, ny)
+            orbPos = Vector2.new(nx, ny)
+            mainMoved = false
         end
     end)
 end
@@ -1264,7 +1275,7 @@ end
 task.spawn(function()
     local elapsed = 0
     local ticks = 0
-    while running and gui.Parent do
+    while running and gui and gui.Parent do
         ticks = ticks + 1
         elapsed = elapsed + 0.5
 
