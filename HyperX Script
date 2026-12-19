@@ -1,0 +1,1238 @@
+--[[
+    HPX · Anime Pixel Legends
+    Delta Executor (Android) · deep canvas + cyan accents
+    -- olliE bench build · v1.0
+]]
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+-- ============================================================
+-- CONFIG
+-- ============================================================
+local CONFIG = {
+    summonRemoteName   = "",   -- FILL: override if auto-detect misses
+    equipRemoteName    = "",   -- FILL: override for equip calls
+    summonArgMode      = "count_banner", -- "count_banner" | "banner_count" | "table"
+    autoSummonInterval = 0.9,
+    equipInterval      = 2.5,
+    scanCap            = 40000,
+    spoofProbability   = 1,    -- cap on probability keys
+    spoofFactor        = 10,   -- cap on multiplier keys
+    tutorialCooldown   = 6,
+}
+
+-- ============================================================
+-- SERVICES / GUARDS
+-- ============================================================
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService      = game:GetService("TweenService")
+local UserInputService  = game:GetService("UserInputService")
+local TeleportService   = game:GetService("TeleportService")
+local VirtualUser       = game:GetService("VirtualUser")
+
+local LP = Players.LocalPlayer
+while not LP do task.wait(0.2); LP = Players.LocalPlayer end
+
+local cloneref          = cloneref or function(o) return o end
+local newcclosure       = newcclosure or function(f) return f end
+local hookfunction_     = hookfunction
+local getconnections_   = getconnections
+local hookmetamethod_   = hookmetamethod
+local getnamecallmethod_= getnamecallmethod
+local checkcaller_      = checkcaller
+
+-- ============================================================
+-- PALETTE · deep canvas + cyan / violet accents
+-- ============================================================
+local C = {
+    canvas  = Color3.fromRGB(11, 13, 18),
+    panel   = Color3.fromRGB(18, 21, 28),
+    panel2  = Color3.fromRGB(24, 28, 37),
+    raised  = Color3.fromRGB(30, 35, 46),
+    stroke  = Color3.fromRGB(40, 47, 62),
+    text    = Color3.fromRGB(232, 238, 246),
+    sub     = Color3.fromRGB(120, 132, 152),
+    cyan    = Color3.fromRGB(0, 229, 255),
+    violet  = Color3.fromRGB(139, 123, 255),
+    green   = Color3.fromRGB(0, 255, 163),
+    off     = Color3.fromRGB(38, 44, 58),
+    knob    = Color3.fromRGB(255, 255, 255),
+    warn    = Color3.fromRGB(255, 130, 130),
+}
+
+-- ============================================================
+-- UI HELPERS
+-- ============================================================
+local function new(class, props, parent)
+    local inst = Instance.new(class)
+    for k, v in pairs(props) do inst[k] = v end
+    if parent then inst.Parent = parent end
+    return inst
+end
+
+local function corner(parent, r)
+    return new("UICorner", { CornerRadius = UDim.new(0, r or 10) }, parent)
+end
+
+local function stroke(parent, col, th)
+    return new("UIStroke", {
+        Color = col or C.stroke,
+        Thickness = th or 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, parent)
+end
+
+-- ============================================================
+-- STATE
+-- ============================================================
+local State = {
+    category = "teams",
+    teams   = { auto = false, mode = 1 },
+    summon  = { auto = false, count = 1, banner = 1 },
+    luck    = {
+        summonFighter = true,
+        petEgg        = false,
+        beastEgg      = false,
+        storyDrop     = false,
+        secretBoss    = false,
+        raidBoss      = false,
+        bossRush      = false,
+    },
+    gears   = { auto = false, mode = 1 },
+    pets    = { auto = false, mode = 1 },
+    antiAfk = true,
+    reconnect = true,
+}
+
+local running = true
+local UI = {}
+
+-- ============================================================
+-- RARITY TABLE (used by luck cap checks)
+-- ============================================================
+local TIERS = {
+    { label = "Common",    rank = 1, keys = { "common", "basic", "normal", "standard" } },
+    { label = "Rare",      rank = 2, keys = { "rare", "uncommon", "advanced" } },
+    { label = "Epic",      rank = 3, keys = { "epic", "elite", "a tier" } },
+    { label = "Legendary", rank = 4, keys = { "legendary", "s tier", "super rare" } },
+    { label = "Mythic",    rank = 5, keys = { "mythic", "ultra", "ss tier" } },
+    { label = "Divine",    rank = 6, keys = { "divine", "secret", "godly", "celestial", "ancient", "exclusive", "cosmic", "limited" } },
+}
+
+-- ============================================================
+-- REMOTE DISCOVERY
+-- ============================================================
+local function isRemote(inst)
+    return inst:IsA("RemoteEvent")
+        or inst:IsA("RemoteFunction")
+        or inst:IsA("UnreliableRemoteEvent")
+end
+
+local function allRemotes()
+    local list = {}
+    local roots = { ReplicatedStorage, workspace, LP }
+    for _, root in ipairs(roots) do
+        local ok, desc = pcall(function() return root:GetDescendants() end)
+        if ok and desc then
+            local n = 0
+            for _, inst in ipairs(desc) do
+                n = n + 1
+                if n > CONFIG.scanCap then break end
+                if isRemote(inst) then list[#list + 1] = inst end
+            end
+        end
+    end
+    return list
+end
+
+local function lname(inst)
+    return string.lower(inst.Name or "")
+end
+
+local function matchesAny(name, keys)
+    local n = string.lower(name)
+    for _, k in ipairs(keys) do
+        if string.find(n, k, 1, true) then return true end
+    end
+    return false
+end
+
+local function findRemote(keys, override)
+    if override and override ~= "" then
+        for _, inst in ipairs(allRemotes()) do
+            if inst.Name == override then return inst end
+        end
+    end
+    local best, bestScore = nil, 999
+    for _, inst in ipairs(allRemotes()) do
+        local nm = lname(inst)
+        for i, k in ipairs(keys) do
+            if string.find(nm, k, 1, true) then
+                if i < bestScore then best, bestScore = inst, i end
+                break
+            end
+        end
+    end
+    return best
+end
+
+-- ============================================================
+-- TUTORIAL GUARD
+-- ============================================================
+local TUTORIAL_KEYS = {
+    "tutorial", "onboarding", "tutorialstep", "tutorialstage", "newplayertutorial",
+}
+
+local function isTutorial(inst)
+    local ok, full = pcall(function() return inst:GetFullName() end)
+    if ok and full then
+        local f = string.lower(full)
+        for _, k in ipairs(TUTORIAL_KEYS) do
+            if string.find(f, k, 1, true) then return true end
+        end
+    end
+    return false
+end
+
+-- ============================================================
+-- SAFE ARG SPOOF
+-- ============================================================
+local MULT_PROB_KEYS = {
+    "luck", "chance", "rate", "prob", "probability",
+    "percentage", "dropchance", "droprate", "luckchance", "winchance",
+}
+local MULT_FACTOR_KEYS = {
+    "multiplier", "boost", "bonus", "mult", "luckmult", "luckboost",
+    "luckbonus", "xpboost", "xpmult", "coinmult", "framemult",
+}
+
+local function keyMatches(k, keys)
+    local n = string.lower(k)
+    for _, s in ipairs(keys) do
+        if string.find(n, s, 1, true) then return true end
+    end
+    return false
+end
+
+local function isPureMultTable(t)
+    local count = 0
+    for k, v in pairs(t) do
+        count = count + 1
+        if count > 4 then return false end
+        if typeof(k) ~= "string" then return false end
+        if typeof(v) ~= "number" then return false end
+        if not (keyMatches(k, MULT_PROB_KEYS) or keyMatches(k, MULT_FACTOR_KEYS)) then
+            return false
+        end
+    end
+    return count > 0
+end
+
+local function spoofArgs(args)
+    local out = {}
+    for i = 1, #args do out[i] = args[i] end
+
+    for i = 1, #out do
+        local v = out[i]
+        if typeof(v) == "table" and isPureMultTable(v) then
+            local copy = {}
+            for k, val in pairs(v) do
+                local boosted
+                if keyMatches(k, MULT_PROB_KEYS) then
+                    boosted = math.min(val * 5, CONFIG.spoofProbability)
+                else
+                    boosted = math.min(val * 5, CONFIG.spoofFactor)
+                end
+                if boosted < val then boosted = val end
+                copy[k] = boosted
+            end
+            out[i] = copy
+        end
+    end
+
+    return out
+end
+
+-- ============================================================
+-- LUCK TARGETS
+-- ============================================================
+local LUCK_SETS = {
+    summonFighter = { "summon", "roll", "spin", "gacha", "pull", "wish", "hatch", "banner", "fighter", "draw" },
+    petEgg        = { "pet", "egg" },
+    beastEgg      = { "beast", "egg" },
+    storyDrop     = { "stage", "story", "clear", "victory", "win", "drop", "loot", "reward" },
+    secretBoss    = { "secret", "boss", "drop", "loot", "reward" },
+    raidBoss      = { "raid", "boss", "drop", "loot", "reward" },
+    bossRush      = { "rush", "egg", "bossrush", "bosseg" },
+}
+
+local function luckActiveFor(instName)
+    if isTutorial(instName) then return false end
+    local nm = string.lower(instName or "")
+    for id, keys in pairs(LUCK_SETS) do
+        if State.luck[id] then
+            for _, k in ipairs(keys) do
+                if string.find(nm, k, 1, true) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- ============================================================
+-- NAMECALL HOOK (luck spoof)
+-- ============================================================
+local oldNamecall = nil
+local namecallLive = false
+
+local function installNamecall()
+    if not hookmetamethod_ or not getnamecallmethod_ then return end
+
+    local ok = pcall(function()
+        oldNamecall = hookmetamethod_(game, "__namecall", newcclosure(function(self, ...)
+            local method = getnamecallmethod_()
+            local callerOk = checkcaller_ and checkcaller_() or false
+
+            if not callerOk and (method == "FireServer" or method == "InvokeServer") then
+                if isRemote(self) and not isTutorial(self) and luckActiveFor(self.Name) then
+                    local args = { ... }
+                    if #args > 0 then
+                        local spoofed = spoofArgs(args)
+                        return oldNamecall(self, table.unpack(spoofed))
+                    end
+                end
+            end
+
+            return oldNamecall(self, ...)
+        end))
+    end)
+
+    namecallLive = ok
+end
+
+local function removeNamecall()
+    if namecallLive and oldNamecall and hookmetamethod_ then
+        pcall(function() hookmetamethod_(game, "__namecall", oldNamecall) end)
+    end
+    namecallLive = false
+end
+
+-- ============================================================
+-- AUTO SUMMON
+-- ============================================================
+local BANNERS = { "Normal", "Gold", "Diamond" }
+
+local function fireSummon(count, banner)
+    local remote = findRemote({ "summon", "roll", "spin", "gacha", "pull", "wish", "banner" }, CONFIG.summonRemoteName)
+    if not remote or not remote.Parent then return false end
+
+    local ok = pcall(function()
+        if CONFIG.summonArgMode == "banner_count" then
+            if remote:IsA("RemoteFunction") then remote:InvokeServer(banner, count)
+            else remote:FireServer(banner, count) end
+        elseif CONFIG.summonArgMode == "table" then
+            if remote:IsA("RemoteFunction") then remote:InvokeServer({ amount = count, banner = banner })
+            else remote:FireServer({ amount = count, banner = banner }) end
+        else
+            if remote:IsA("RemoteFunction") then remote:InvokeServer(count, banner)
+            else remote:FireServer(count, banner) end
+        end
+    end)
+
+    return ok
+end
+
+-- ============================================================
+-- AUTO EQUIP
+-- ============================================================
+local EQUIP_SETS = {
+    teams = {
+        keys = { "equip", "team", "lineup", "loadout" },
+        modes = { "Overall Power", "Synergies" },
+        remoteName = "",
+    },
+    gears = {
+        keys = { "equip", "gear", "bestgear", "gears" },
+        modes = { "Best DPS", "Best Defense", "Overall Power", "Role Matched" },
+        remoteName = "",
+    },
+    pets = {
+        keys = { "equip", "pet", "equippet", "pets" },
+        modes = { "DPS", "Support", "Defense" },
+        remoteName = "",
+    },
+}
+
+local function applyEquip(category)
+    local set = EQUIP_SETS[category]
+    if not set then return false end
+    local modeIndex = State[category] and State[category].mode or 1
+    local mode = set.modes[modeIndex]
+    if not mode then return false end
+
+    local remote = findRemote(set.keys, set.remoteName ~= "" and set.remoteName or CONFIG.equipRemoteName)
+    if not remote or not remote.Parent then return false end
+
+    local ok = pcall(function()
+        if remote:IsA("RemoteFunction") then
+            remote:InvokeServer(mode)
+        else
+            remote:FireServer(mode)
+        end
+    end)
+
+    return ok
+end
+
+-- ============================================================
+-- ANTI AFK
+-- ============================================================
+do
+    LP.Idled:Connect(function()
+        if not State.antiAfk then return end
+        pcall(function()
+            VirtualUser:CaptureControllerByClient()
+            VirtualUser:Button2Down(Vector2.new())
+            task.wait(0.1)
+            VirtualUser:Button2Up(Vector2.new())
+        end)
+    end)
+
+    task.spawn(function()
+        while running and gui and gui.Parent do
+            if State.antiAfk then
+                pcall(function()
+                    VirtualUser:CaptureControllerByClient()
+                    VirtualUser:ClickButton1(Vector2.new())
+                end)
+            end
+            task.wait(45)
+        end
+    end)
+end
+
+-- ============================================================
+-- AUTO RECONNECT
+-- ============================================================
+do
+    local function onSelfDrop()
+        if not State.reconnect then return end
+        task.wait(0.6)
+        pcall(function()
+            if #Players:GetPlayers() <= 1 then
+                TeleportService:Teleport(game.PlaceId, LP)
+            else
+                TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
+            end
+        end)
+    end
+
+    Players.PlayerRemoving:Connect(function(p)
+        if p == LP then onSelfDrop() end
+    end)
+
+    LP.AncestryChanged:Connect(function(_, parent)
+        if not parent then onSelfDrop() end
+    end)
+end
+
+-- ============================================================
+-- RESPONSIVE DIMENSIONS
+-- ============================================================
+local vp = Vector2.new(400, 700)
+do
+    local cam = workspace.CurrentCamera
+    if cam and cam.ViewportSize then vp = cam.ViewportSize end
+end
+
+local UI_W = math.clamp(math.floor(vp.X * 0.88), 300, 360)
+local UI_H = math.clamp(math.floor(vp.Y * 0.56), 300, 400)
+local BASE_POS = UDim2.new(0.5, -math.floor(UI_W / 2), 0.5, -math.floor(UI_H / 2))
+
+-- ============================================================
+-- UI BUILD
+-- ============================================================
+local gui
+do
+    local parent
+    local ok = pcall(function()
+        parent = cloneref(game:GetService("CoreGui"))
+        local probe = Instance.new("Folder")
+        probe.Parent = parent
+        probe:Destroy()
+    end)
+    if not ok or not parent then parent = LP:WaitForChild("PlayerGui") end
+
+    local old = parent:FindFirstChild("HPX")
+    if old then old:Destroy() end
+
+    gui = new("ScreenGui", {
+        Name = "HPX",
+        ResetOnSpawn = false,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        IgnoreGuiInset = true,
+    }, parent)
+end
+
+local shadow = new("Frame", {
+    Size = UDim2.new(0, UI_W, 0, UI_H),
+    Position = UDim2.new(BASE_POS.X.Scale, BASE_POS.X.Offset + 4, BASE_POS.Y.Scale, BASE_POS.Y.Offset + 6),
+    BackgroundColor3 = C.cyan,
+    BackgroundTransparency = 0.86,
+    BorderSizePixel = 0,
+}, gui)
+corner(shadow, 16)
+
+local main = new("Frame", {
+    Size = UDim2.new(0, UI_W, 0, UI_H),
+    Position = BASE_POS,
+    BackgroundColor3 = C.canvas,
+    BorderSizePixel = 0,
+}, gui)
+corner(main, 14)
+stroke(main, C.stroke, 1)
+
+local topbar = new("Frame", {
+    Size = UDim2.new(1, 0, 0, 42),
+    BackgroundColor3 = C.panel,
+    BorderSizePixel = 0,
+}, main)
+corner(topbar, 14)
+
+new("Frame", {
+    Size = UDim2.new(1, 0, 0, 22),
+    Position = UDim2.new(0, 0, 1, -22),
+    BackgroundColor3 = C.panel,
+    BorderSizePixel = 0,
+}, topbar)
+
+new("Frame", {
+    Size = UDim2.new(0, 3, 0, 26),
+    Position = UDim2.new(0, 12, 0, 8),
+    BackgroundColor3 = C.cyan,
+    BorderSizePixel = 0,
+}, topbar)
+
+new("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.new(0, 22, 0, 8),
+    Size = UDim2.new(0, 90, 0, 16),
+    Font = Enum.Font.GothamBlack,
+    Text = "HPX",
+    TextColor3 = C.cyan,
+    TextSize = 15,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, topbar)
+
+new("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.new(0, 22, 0, 24),
+    Size = UDim2.new(0, 150, 0, 12),
+    Font = Enum.Font.GothamMedium,
+    Text = "anime pixel legends",
+    TextColor3 = C.sub,
+    TextSize = 9,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, topbar)
+
+local function barButton(xoff, label, cb)
+    local b = new("TextButton", {
+        Position = UDim2.new(1, xoff, 0, 10),
+        Size = UDim2.new(0, 22, 0, 22),
+        BackgroundColor3 = C.panel2,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Font = Enum.Font.GothamBold,
+        Text = label,
+        TextColor3 = C.text,
+        TextSize = 14,
+        ZIndex = 3,
+    }, topbar)
+    corner(b, 7)
+    stroke(b, C.stroke, 1)
+    b.MouseEnter:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = C.raised }):Play()
+    end)
+    b.MouseLeave:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = C.panel2 }):Play()
+    end)
+    b.MouseButton1Click:Connect(cb)
+    return b
+end
+
+local minBtn = barButton(-62, "–", function() end)
+local closeBtn = barButton(-34, "×", function() end)
+closeBtn.TextColor3 = C.warn
+
+-- ============================================================
+-- BODY
+-- ============================================================
+local body = new("Frame", {
+    Position = UDim2.new(0, 0, 0, 42),
+    Size = UDim2.new(1, 0, 1, -42),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+}, main)
+
+local sidebar = new("Frame", {
+    Size = UDim2.new(0, 94, 1, 0),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+}, body)
+new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
+new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 8) }, sidebar)
+
+local content = new("ScrollingFrame", {
+    Position = UDim2.new(0, 94, 0, 0),
+    Size = UDim2.new(1, -94, 1, 0),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = C.cyan,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ScrollingDirection = Enum.ScrollingDirection.Y,
+}, body)
+
+-- ============================================================
+-- WIDGET COUNTER
+-- ============================================================
+local order = 0
+local function nextOrder()
+    order = order + 1
+    return order
+end
+
+-- ============================================================
+-- WIDGETS
+-- ============================================================
+local function sectionHeader(parent, title)
+    return new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 14),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        Text = string.upper(title),
+        TextColor3 = C.sub,
+        TextSize = 9,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        LayoutOrder = nextOrder(),
+    }, parent)
+end
+
+local function toggleRow(parent, label, sublabel, initial, onChange)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, sublabel and 38 or 32),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(),
+    }, parent)
+    corner(row, 9)
+    stroke(row, C.stroke, 1)
+
+    new("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 10, 0, sublabel and 5 or 7),
+        Size = UDim2.new(1, -70, 0, 15),
+        Font = Enum.Font.GothamMedium,
+        Text = label,
+        TextColor3 = C.text,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+
+    if sublabel then
+        new("TextLabel", {
+            BackgroundTransparency = 1,
+            Position = UDim2.new(0, 10, 0, 20),
+            Size = UDim2.new(1, -70, 0, 12),
+            Font = Enum.Font.Gotham,
+            Text = sublabel,
+            TextColor3 = C.sub,
+            TextSize = 9,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, row)
+    end
+
+    local track = new("Frame", {
+        Position = UDim2.new(1, -50, 0.5, -10),
+        Size = UDim2.new(0, 40, 0, 20),
+        BackgroundColor3 = C.off,
+        BorderSizePixel = 0,
+    }, row)
+    corner(track, 10)
+
+    local knob = new("Frame", {
+        Position = UDim2.new(0, 3, 0.5, -7),
+        Size = UDim2.new(0, 14, 0, 14),
+        BackgroundColor3 = C.knob,
+        BorderSizePixel = 0,
+        ZIndex = 2,
+    }, track)
+    corner(knob, 7)
+
+    local hit = new("TextButton", {
+        Size = UDim2.new(1, 0, 1, 0),
+        BackgroundTransparency = 1,
+        Text = "",
+    }, row)
+
+    local value = initial and true or false
+
+    local function paint(v)
+        TweenService:Create(track, TweenInfo.new(0.16, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = v and C.cyan or C.off,
+        }):Play()
+        TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quad), {
+            Position = v and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7),
+        }):Play()
+    end
+
+    local function set(v, silent)
+        value = v
+        paint(v)
+        if not silent and onChange then onChange(v) end
+    end
+
+    hit.MouseButton1Click:Connect(function() set(not value) end)
+    if value then paint(true) end
+
+    return { set = set, value = function() return value end, row = row }
+end
+
+local function dropdownRow(parent, label, options, index, onChange)
+    local ROW_H = 32
+    local OPT_H = 26
+    local open = false
+    local cur = index or 1
+
+    local box = new("Frame", {
+        Size = UDim2.new(1, 0, 0, ROW_H),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        LayoutOrder = nextOrder(),
+    }, parent)
+    corner(box, 9)
+    stroke(box, C.stroke, 1)
+
+    local head = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, ROW_H),
+        BackgroundTransparency = 1,
+        Text = "",
+        ZIndex = 2,
+    }, box)
+
+    new("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 10, 0, 0),
+        Size = UDim2.new(0, 100, 0, ROW_H),
+        Font = Enum.Font.GothamMedium,
+        Text = label,
+        TextColor3 = C.text,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, box)
+
+    local valueLbl = new("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 100, 0, 0),
+        Size = UDim2.new(1, -128, 0, ROW_H),
+        Font = Enum.Font.GothamBold,
+        Text = tostring(options[cur]),
+        TextColor3 = C.cyan,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, box)
+
+    local arrow = new("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.new(1, -24, 0, 0),
+        Size = UDim2.new(0, 16, 0, ROW_H),
+        Font = Enum.Font.GothamBold,
+        Text = "▾",
+        TextColor3 = C.sub,
+        TextSize = 12,
+    }, box)
+
+    local optFrame = new("Frame", {
+        Position = UDim2.new(0, 0, 0, ROW_H),
+        Size = UDim2.new(1, 0, 0, #options * OPT_H),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+    }, box)
+
+    local optionButtons = {}
+
+    local function collapse()
+        open = false
+        TweenService:Create(box, TweenInfo.new(0.16, Enum.EasingStyle.Quad), {
+            Size = UDim2.new(1, 0, 0, ROW_H),
+        }):Play()
+        arrow.Text = "▾"
+    end
+
+    local function expand()
+        open = true
+        TweenService:Create(box, TweenInfo.new(0.16, Enum.EasingStyle.Quad), {
+            Size = UDim2.new(1, 0, 0, ROW_H + #options * OPT_H),
+        }):Play()
+        arrow.Text = "▴"
+    end
+
+    for i, opt in ipairs(options) do
+        local b = new("TextButton", {
+            Position = UDim2.new(0, 0, 0, (i - 1) * OPT_H),
+            Size = UDim2.new(1, 0, 0, OPT_H),
+            BackgroundColor3 = C.panel2,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Font = Enum.Font.Gotham,
+            Text = "   " .. tostring(opt),
+            TextColor3 = C.text,
+            TextSize = 11,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ZIndex = 3,
+        }, optFrame)
+
+        b.MouseEnter:Connect(function()
+            TweenService:Create(b, TweenInfo.new(0.1), { BackgroundColor3 = C.raised }):Play()
+        end)
+        b.MouseLeave:Connect(function()
+            TweenService:Create(b, TweenInfo.new(0.1), { BackgroundColor3 = C.panel2 }):Play()
+        end)
+        b.MouseButton1Click:Connect(function()
+            cur = i
+            valueLbl.Text = tostring(opt)
+            collapse()
+            if onChange then onChange(i, opt) end
+        end)
+        optionButtons[i] = b
+    end
+
+    head.MouseButton1Click:Connect(function()
+        if open then collapse() else expand() end
+    end)
+
+    return {
+        set = function(i, silent)
+            cur = i
+            valueLbl.Text = tostring(options[i])
+            if not silent and onChange then onChange(i, options[i]) end
+        end,
+        value = function() return cur, options[cur] end,
+        box = box,
+    }
+end
+
+-- ============================================================
+-- PAGES
+-- ============================================================
+local pages = {}
+local CATEGORIES = {
+    { id = "teams",  label = "Teams" },
+    { id = "summon", label = "Summon & Luck" },
+    { id = "gears",  label = "Gears" },
+    { id = "pets",   label = "Pets" },
+}
+
+local function makePage(id)
+    local page = new("Frame", {
+        Size = UDim2.new(1, -20, 0, 0),
+        Position = UDim2.new(0, 10, 0, 8),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+    }, content)
+    new("UIListLayout", { Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+    pages[id] = page
+    return page
+end
+
+for _, cat in ipairs(CATEGORIES) do makePage(cat.id) end
+
+-- ============================================================
+-- SIDEBAR NAV
+-- ============================================================
+local navButtons = {}
+
+local function selectCategory(id)
+    State.category = id
+    for cid, page in pairs(pages) do
+        page.Visible = (cid == id)
+    end
+    for cid, btn in pairs(navButtons) do
+        local active = (cid == id)
+        TweenService:Create(btn, TweenInfo.new(0.15), {
+            BackgroundColor3 = active and C.raised or C.panel,
+        }):Play()
+        TweenService:Create(btn.bar, TweenInfo.new(0.15), {
+            BackgroundTransparency = active and 0 or 1,
+        }):Play()
+        btn.lbl.TextColor3 = active and C.cyan or C.sub
+    end
+end
+
+for _, cat in ipairs(CATEGORIES) do
+    local b = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, 36),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+        LayoutOrder = nextOrder(),
+    }, sidebar)
+    corner(b, 9)
+    stroke(b, C.stroke, 1)
+
+    b.bar = new("Frame", {
+        Size = UDim2.new(0, 3, 0, 22),
+        Position = UDim2.new(0, 0, 0.5, -11),
+        BackgroundColor3 = C.cyan,
+        BorderSizePixel = 0,
+        BackgroundTransparency = 1,
+    }, b)
+    corner(b.bar, 2)
+
+    b.lbl = new("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 8, 0, 0),
+        Size = UDim2.new(1, -10, 1, 0),
+        Font = Enum.Font.GothamMedium,
+        Text = cat.label,
+        TextColor3 = C.sub,
+        TextSize = 10,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Center,
+    }, b)
+
+    b.MouseButton1Click:Connect(function() selectCategory(cat.id) end)
+    navButtons[cat.id] = b
+end
+
+-- ============================================================
+-- PAGE · TEAMS
+-- ============================================================
+do
+    local p = pages.teams
+    sectionHeader(p, "Auto Equip Best Team")
+
+    UI.teamToggle = toggleRow(p, "Auto Equip Best Team", "equips on a timer while on", false, function(v)
+        State.teams.auto = v
+    end)
+
+    UI.teamMode = dropdownRow(p, "Mode", { "Overall Power", "Synergies" }, 1, function(i, opt)
+        State.teams.mode = i
+    end)
+
+    sectionHeader(p, "Notes")
+    new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 30),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        Text = "Overall Power ranks fighters by raw power score. Synergies weights fighters that complement each other.",
+        TextColor3 = C.sub,
+        TextSize = 9,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        LayoutOrder = nextOrder(),
+    }, p)
+end
+
+-- ============================================================
+-- PAGE · SUMMON & LUCK
+-- ============================================================
+do
+    local p = pages.summon
+    sectionHeader(p, "Auto Summon")
+
+    UI.summonToggle = toggleRow(p, "Auto Summon", "fires the summon remote on a timer", false, function(v)
+        State.summon.auto = v
+    end)
+
+    UI.summonCount = dropdownRow(p, "Amount", { "1", "10", "50" }, 1, function(i)
+        State.summon.count = ({ 1, 10, 50 })[i]
+    end)
+
+    UI.summonBanner = dropdownRow(p, "Banner", { "Normal", "Gold", "Diamond" }, 1, function(i, opt)
+        State.summon.banner = i
+    end)
+
+    sectionHeader(p, "Enhanced Luck")
+
+    UI.luckSummon = toggleRow(p, "Fighter Summons", "Mythic · Secret · Divine", true, function(v) State.luck.summonFighter = v end)
+    UI.luckPet    = toggleRow(p, "Pet Eggs", "", false, function(v) State.luck.petEgg = v end)
+    UI.luckBeast  = toggleRow(p, "Beast Eggs", "", false, function(v) State.luck.beastEgg = v end)
+    UI.luckStory  = toggleRow(p, "Story Mode Item Drops", "", false, function(v) State.luck.storyDrop = v end)
+    UI.luckSecret = toggleRow(p, "Secret Boss Drops", "", false, function(v) State.luck.secretBoss = v end)
+    UI.luckRaid   = toggleRow(p, "Raid Boss Drops", "", false, function(v) State.luck.raidBoss = v end)
+    UI.luckRush   = toggleRow(p, "Boss Rush Eggs", "", false, function(v) State.luck.bossRush = v end)
+
+    sectionHeader(p, "Systems")
+
+    UI.antiAfk = toggleRow(p, "Anti AFK", "nudges the client every 45s", true, function(v) State.antiAfk = v end)
+    UI.reconnect = toggleRow(p, "Auto Reconnect", "rejoins on disconnect", true, function(v) State.reconnect = v end)
+end
+
+-- ============================================================
+-- PAGE · GEARS
+-- ============================================================
+do
+    local p = pages.gears
+    sectionHeader(p, "Auto Equip Best Gears")
+
+    UI.gearToggle = toggleRow(p, "Auto Equip Best Gears", "equips on a timer while on", false, function(v)
+        State.gears.auto = v
+    end)
+
+    UI.gearMode = dropdownRow(p, "Mode", { "Best DPS", "Best Defense", "Overall Power", "Role Matched" }, 1, function(i)
+        State.gears.mode = i
+    end)
+
+    sectionHeader(p, "Notes")
+    new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 30),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        Text = "Role Matched pairs gears to each fighter's role — DPS to attackers, Defense to tanks, Support to healers.",
+        TextColor3 = C.sub,
+        TextSize = 9,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        LayoutOrder = nextOrder(),
+    }, p)
+end
+
+-- ============================================================
+-- PAGE · PETS
+-- ============================================================
+do
+    local p = pages.pets
+    sectionHeader(p, "Auto Equip Best Pets")
+
+    UI.petToggle = toggleRow(p, "Auto Equip Best Pets", "equips on a timer while on", false, function(v)
+        State.pets.auto = v
+    end)
+
+    UI.petMode = dropdownRow(p, "Mode", { "DPS", "Support", "Defense" }, 1, function(i)
+        State.pets.mode = i
+    end)
+
+    sectionHeader(p, "Notes")
+    new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 30),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        Text = "DPS prioritises damage pets, Support prioritises buffs and heals, Defense prioritises tanks.",
+        TextColor3 = C.sub,
+        TextSize = 9,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        LayoutOrder = nextOrder(),
+    }, p)
+end
+
+-- ============================================================
+-- DRAG
+-- ============================================================
+do
+    local dragging, dragStart, startMain, startShadow = false, nil, nil, nil
+
+    topbar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startMain = main.Position
+            startShadow = shadow.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(startMain.X.Scale, startMain.X.Offset + delta.X, startMain.Y.Scale, startMain.Y.Offset + delta.Y)
+            shadow.Position = UDim2.new(startShadow.X.Scale, startShadow.X.Offset + delta.X, startShadow.Y.Scale, startShadow.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+-- ============================================================
+-- FLOATING ORB · stylized HPX
+-- ============================================================
+local ORB = 58
+
+local orb = new("TextButton", {
+    Size = UDim2.new(0, ORB, 0, ORB),
+    Position = UDim2.new(0.5, -math.floor(ORB / 2), 0.5, -math.floor(ORB / 2)),
+    BackgroundColor3 = C.canvas,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Text = "",
+    Visible = false,
+    ZIndex = 10,
+    ClipsDescendants = true,
+}, gui)
+corner(orb, ORB / 2)
+stroke(orb, C.cyan, 2)
+
+local orbGlow = new("Frame", {
+    Size = UDim2.new(0, ORB + 12, 0, ORB + 12),
+    Position = UDim2.new(0, -6, 0, -6),
+    BackgroundColor3 = C.cyan,
+    BackgroundTransparency = 0.84,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 9,
+}, orb)
+corner(orbGlow, (ORB + 12) / 2)
+
+-- diagonal slash accents
+for _, spec in ipairs({
+    { x = 0.72, rot = 35, w = 0.10, h = 0.42 },
+    { x = 0.18, rot = 35, w = 0.10, h = 0.42 },
+}) do
+    new("Frame", {
+        Size = UDim2.new(spec.w, 0, spec.h, 0),
+        Position = UDim2.new(spec.x, 0, 0.29, 0),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BackgroundColor3 = C.cyan,
+        BackgroundTransparency = 0.82,
+        BorderSizePixel = 0,
+        Rotation = spec.rot,
+    }, orb)
+end
+
+new("TextLabel", {
+    BackgroundTransparency = 1,
+    Size = UDim2.new(1, 0, 1, 0),
+    Font = Enum.Font.GothamBlack,
+    Text = "HPX",
+    TextColor3 = C.cyan,
+    TextSize = 14,
+    ZIndex = 3,
+}, orb)
+
+new("Frame", {
+    Size = UDim2.new(0, 26, 0, 1),
+    Position = UDim2.new(0.5, -13, 0.68, 0),
+    BackgroundColor3 = C.cyan,
+    BorderSizePixel = 0,
+    ZIndex = 3,
+}, orb)
+
+-- ============================================================
+-- MINIMIZE / CLOSE
+-- ============================================================
+local minimized = false
+
+local function setMinimized(v)
+    minimized = v
+    main.Visible = not v
+    shadow.Visible = not v
+    orb.Visible = v
+    orbGlow.Visible = v
+
+    if v then
+        local abs = main.AbsolutePosition
+        orb.Position = UDim2.new(
+            0, math.clamp(abs.X + UI_W - ORB, 4, vp.X - ORB - 4),
+            0, math.clamp(abs.Y, 4, vp.Y - ORB - 4)
+        )
+        orb.Size = UDim2.new(0, 0, 0, 0)
+        TweenService:Create(orb, TweenInfo.new(0.16, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Size = UDim2.new(0, ORB, 0, ORB),
+        }):Play()
+    end
+end
+
+minBtn.MouseButton1Click:Connect(function()
+    setMinimized(not minimized)
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+    State.teams.auto = false
+    State.summon.auto = false
+    State.gears.auto = false
+    State.pets.auto = false
+    running = false
+    removeNamecall()
+    gui:Destroy()
+end)
+
+-- orb drag + tap
+do
+    local dragging, dragStart, startPos, moved = false, nil, nil, 0
+
+    orb.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            moved = 0
+            dragStart = input.Position
+            startPos = orb.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if moved < 8 then setMinimized(false) end
+                end
+            end)
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            moved = math.abs(delta.X) + math.abs(delta.Y)
+            orb.Position = UDim2.new(
+                0, math.clamp(startPos.X.Offset + delta.X, 4, vp.X - ORB - 4),
+                0, math.clamp(startPos.Y.Offset + delta.Y, 4, vp.Y - ORB - 4)
+            )
+        end
+    end)
+end
+
+-- ============================================================
+-- AUTOMATION LOOPS
+-- ============================================================
+task.spawn(function()
+    local elapsed = 0
+    local ticks = 0
+    while running and gui.Parent do
+        ticks = ticks + 1
+        elapsed = elapsed + 0.5
+
+        if State.summon.auto and elapsed >= CONFIG.autoSummonInterval then
+            local banner = BANNERS[State.summon.banner] or "Normal"
+            fireSummon(State.summon.count, banner)
+            elapsed = 0
+        end
+
+        if ticks % 5 == 0 then
+            if State.teams.auto then applyEquip("teams") end
+            if State.gears.auto then applyEquip("gears") end
+            if State.pets.auto  then applyEquip("pets")  end
+        end
+
+        task.wait(0.5)
+    end
+end)
+
+-- ============================================================
+-- BOOT
+-- ============================================================
+installNamecall()
+selectCategory("teams")
+
+UI.summonCount.set(1, true)
+UI.summonBanner.set(1, true)
