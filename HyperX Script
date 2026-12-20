@@ -1,10 +1,9 @@
+--!nocheck
 --[[
-    HPX · Anime Pixel Legends
-    Delta Executor (Android) · deep canvas + cyan accents
-    -- olliE bench build · v1.1
+    HPX - Anime Pixel Legends
+    Delta Executor (Android) - deep canvas + cyan accents
+    olliE bench build - v1.3 (hardened)
 ]]
-
-if not game:IsLoaded() then game.Loaded:Wait() end
 
 -- ============================================================
 -- CONFIG
@@ -12,38 +11,90 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 local CONFIG = {
     summonRemoteName   = "",   -- FILL: override if auto-detect misses
     equipRemoteName    = "",   -- FILL: override for equip calls
-    summonArgMode      = "count_banner", -- "count_banner" | "banner_count" | "table"
     autoSummonInterval = 0.9,
     equipInterval      = 2.5,
     scanCap            = 40000,
-    spoofProbability   = 1,    -- cap on probability keys
-    spoofFactor        = 10,   -- cap on multiplier keys
-    tutorialCooldown   = 6,
+    spoofProbability   = 1,
+    spoofFactor        = 10,
+    luckHook           = true,  -- set false if the executor crashes on start
 }
 
 -- ============================================================
--- SERVICES / GUARDS
+-- SAFE GLOBALS
 -- ============================================================
-local Players           = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local TweenService      = game:GetService("TweenService")
-local UserInputService  = game:GetService("UserInputService")
-local TeleportService   = game:GetService("TeleportService")
-local VirtualUser       = game:GetService("VirtualUser")
+local genv = (getgenv and getgenv()) or _G
+local cloneref         = cloneref or function(o) return o end
+local newcclosure      = newcclosure or function(f) return f end
+local hookmetamethod_  = rawget(genv, "hookmetamethod") or hookmetamethod
+local getnamecallmethod_ = rawget(genv, "getnamecallmethod") or getnamecallmethod
+local checkcaller_     = rawget(genv, "checkcaller") or checkcaller
 
-local LP = Players.LocalPlayer
-while not LP do task.wait(0.2); LP = Players.LocalPlayer end
+local function svc(name)
+    local ok, s = pcall(function() return game:GetService(name) end)
+    if ok then return s end
+    return nil
+end
 
-local cloneref          = cloneref or function(o) return o end
-local newcclosure       = newcclosure or function(f) return f end
-local hookfunction_     = hookfunction
-local getconnections_   = getconnections
-local hookmetamethod_   = hookmetamethod
-local getnamecallmethod_= getnamecallmethod
-local checkcaller_      = checkcaller
+local Players           = svc("Players")
+local ReplicatedStorage = svc("ReplicatedStorage")
+local TweenService      = svc("TweenService")
+local UserInputService  = svc("UserInputService")
+local TeleportService   = svc("TeleportService")
+local VirtualUser       = svc("VirtualUser")
+local RunService        = svc("RunService")
+
+local LP = Players and Players.LocalPlayer
+local waited = 0
+while not LP and waited < 10 do
+    task.wait(0.2)
+    waited = waited + 0.2
+    LP = Players and Players.LocalPlayer
+end
 
 -- ============================================================
--- PALETTE · deep canvas + cyan / violet accents
+-- VISIBLE ERROR REPORT (instead of silent nothing)
+-- ============================================================
+local function fatal(stage, err)
+    pcall(function() warn("[HPX] " .. tostring(stage) .. " -> " .. tostring(err)) end)
+    pcall(function()
+        local pg = LP and LP:FindFirstChild("PlayerGui")
+        if not pg then return end
+        local old = pg:FindFirstChild("HPX_ERR")
+        if old then old:Destroy() end
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "HPX_ERR"
+        sg.DisplayOrder = 999
+        sg.ResetOnSpawn = false
+        sg.Parent = pg
+        local f = Instance.new("TextLabel")
+        f.Size = UDim2.new(1, -24, 0, 150)
+        f.Position = UDim2.new(0, 12, 0, 12)
+        f.BackgroundColor3 = Color3.fromRGB(70, 8, 8)
+        f.BorderSizePixel = 0
+        f.TextColor3 = Color3.fromRGB(255, 230, 230)
+        f.Font = Enum.Font.Code
+        f.TextSize = 12
+        f.TextWrapped = true
+        f.TextXAlignment = Enum.TextXAlignment.Left
+        f.TextYAlignment = Enum.TextYAlignment.Top
+        f.Text = "HPX failed at: " .. tostring(stage) .. "\n\n" .. tostring(err)
+        f.Parent = sg
+    end)
+end
+
+if not LP then
+    fatal("startup", "LocalPlayer never appeared")
+    return
+end
+
+-- kill previous instance
+pcall(function()
+    if genv.HPX_DESTROY then genv.HPX_DESTROY() end
+end)
+genv.HPX_RUNNING = true
+
+-- ============================================================
+-- PALETTE
 -- ============================================================
 local C = {
     canvas  = Color3.fromRGB(11, 13, 18),
@@ -54,7 +105,6 @@ local C = {
     text    = Color3.fromRGB(232, 238, 246),
     sub     = Color3.fromRGB(120, 132, 152),
     cyan    = Color3.fromRGB(0, 229, 255),
-    violet  = Color3.fromRGB(139, 123, 255),
     green   = Color3.fromRGB(0, 255, 163),
     off     = Color3.fromRGB(38, 44, 58),
     knob    = Color3.fromRGB(255, 255, 255),
@@ -62,13 +112,14 @@ local C = {
 }
 
 -- ============================================================
--- UI HELPERS
+-- BOOT (everything runs inside xpcall so errors are visible)
 -- ============================================================
+local function boot()
+
 local function new(class, props, parent)
     local inst = Instance.new(class)
     for k, v in pairs(props) do
-        local ok = pcall(function() inst[k] = v end)
-        if not ok then warn("[HPX] skipped prop:", class, k) end
+        pcall(function() inst[k] = v end)
     end
     if parent then inst.Parent = parent end
     return inst
@@ -86,21 +137,19 @@ local function stroke(parent, col, th)
     }, parent)
 end
 
--- reliable tap: touch-down on Android + every other event, debounced
+-- tap helper: fires on touch-down (reliable on Android), debounced
 local function onTap(button, fn)
     local cooling = false
     local function fire()
         if cooling then return end
         cooling = true
         pcall(fn)
-        task.delay(0.18, function() cooling = false end)
+        task.delay(0.2, function() cooling = false end)
     end
 
     button.InputBegan:Connect(function(input)
         local t = input.UserInputType
-        if t == Enum.UserInputType.Touch
-            or t == Enum.UserInputType.MouseButton1
-            or t == Enum.UserInputType.MouseMovement then
+        if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
             fire()
         end
     end)
@@ -110,7 +159,6 @@ local function onTap(button, fn)
     return fire
 end
 
--- true when the touch landed on a control (walk up the tree)
 local function isControl(target, stopAt)
     local t = target
     local guard = 0
@@ -146,19 +194,6 @@ local State = {
 
 local running = true
 local UI = {}
-local gui            -- declared early: used by Anti-AFK + automation loops
-
--- ============================================================
--- RARITY TABLE (used by luck cap checks)
--- ============================================================
-local TIERS = {
-    { label = "Common",    rank = 1, keys = { "common", "basic", "normal", "standard" } },
-    { label = "Rare",      rank = 2, keys = { "rare", "uncommon", "advanced" } },
-    { label = "Epic",      rank = 3, keys = { "epic", "elite", "a tier" } },
-    { label = "Legendary", rank = 4, keys = { "legendary", "s tier", "super rare" } },
-    { label = "Mythic",    rank = 5, keys = { "mythic", "ultra", "ss tier" } },
-    { label = "Divine",    rank = 6, keys = { "divine", "secret", "godly", "celestial", "ancient", "exclusive", "cosmic", "limited" } },
-}
 
 -- ============================================================
 -- REMOTE DISCOVERY
@@ -173,40 +208,31 @@ local function allRemotes()
     local list = {}
     local roots = { ReplicatedStorage, workspace, LP }
     for _, root in ipairs(roots) do
-        local ok, desc = pcall(function() return root:GetDescendants() end)
-        if ok and desc then
-            local n = 0
-            for _, inst in ipairs(desc) do
-                n = n + 1
-                if n > CONFIG.scanCap then break end
-                if isRemote(inst) then list[#list + 1] = inst end
+        if root then
+            local ok, desc = pcall(function() return root:GetDescendants() end)
+            if ok and desc then
+                local n = 0
+                for _, inst in ipairs(desc) do
+                    n = n + 1
+                    if n > CONFIG.scanCap then break end
+                    if isRemote(inst) then list[#list + 1] = inst end
+                end
             end
         end
     end
     return list
 end
 
-local function lname(inst)
-    return string.lower(inst.Name or "")
-end
-
-local function matchesAny(name, keys)
-    local n = string.lower(name)
-    for _, k in ipairs(keys) do
-        if string.find(n, k, 1, true) then return true end
-    end
-    return false
-end
-
 local function findRemote(keys, override)
+    local remotes = allRemotes()
     if override and override ~= "" then
-        for _, inst in ipairs(allRemotes()) do
+        for _, inst in ipairs(remotes) do
             if inst.Name == override then return inst end
         end
     end
     local best, bestScore = nil, 999
-    for _, inst in ipairs(allRemotes()) do
-        local nm = lname(inst)
+    for _, inst in ipairs(remotes) do
+        local nm = string.lower(inst.Name or "")
         for i, k in ipairs(keys) do
             if string.find(nm, k, 1, true) then
                 if i < bestScore then best, bestScore = inst, i end
@@ -327,7 +353,7 @@ local function luckActiveFor(instName)
 end
 
 -- ============================================================
--- NAMECALL HOOK (luck spoof)
+-- NAMECALL HOOK
 -- ============================================================
 local SUMMON_KEYS = { "summon", "roll", "spin", "gacha", "pull", "wish", "banner" }
 
@@ -349,15 +375,17 @@ local function hasKeyIn(lowerName, keys)
 end
 
 local function installNamecall()
-    if not hookmetamethod_ or not getnamecallmethod_ then return end
+    if not CONFIG.luckHook then return end
+    if type(hookmetamethod_) ~= "function" or type(getnamecallmethod_) ~= "function" then
+        return
+    end
 
     local ok = pcall(function()
         oldNamecall = hookmetamethod_(game, "__namecall", newcclosure(function(self, ...)
             local method = getnamecallmethod_()
             local args = { ... }
-            local callerOk = checkcaller_ and checkcaller_() or false
+            local callerOk = (type(checkcaller_) == "function") and checkcaller_() or false
 
-            -- only FireServer, never InvokeServer (yielding breaks the hook)
             if not callerOk and method == "FireServer" and typeof(self) == "Instance" then
                 local okName, nm = pcall(function() return self.Name end)
                 if okName and nm then
@@ -365,7 +393,6 @@ local function installNamecall()
                     local blocked = hasKeyIn(lower, BLOCK_KEYS) ~= nil
 
                     if not blocked and not isTutorial(self) then
-                        -- record real summon args so Auto Summon can replay them
                         if hasKeyIn(lower, SUMMON_KEYS) then
                             local copy = {}
                             for i = 1, #args do copy[i] = args[i] end
@@ -391,7 +418,7 @@ local function installNamecall()
 end
 
 local function removeNamecall()
-    if namecallLive and oldNamecall and hookmetamethod_ then
+    if namecallLive and oldNamecall and type(hookmetamethod_) == "function" then
         pcall(function() hookmetamethod_(game, "__namecall", oldNamecall) end)
     end
     namecallLive = false
@@ -402,18 +429,16 @@ end
 -- ============================================================
 local BANNERS = { "Normal", "Gold", "Diamond" }
 
-local function fireSummon(count, banner)
+local function fireSummon()
     local remote = findRemote(SUMMON_KEYS, CONFIG.summonRemoteName)
     if not remote or not remote.Parent then return false end
 
-    -- replay the exact args from your last manual summon; never send guessed args
     local recorded = lastSummonArgs[remote.Name]
     if not recorded then return false end
 
-    local ok = pcall(function()
+    return pcall(function()
         remote:FireServer(table.unpack(recorded))
     end)
-    return ok
 end
 
 -- ============================================================
@@ -423,17 +448,14 @@ local EQUIP_SETS = {
     teams = {
         keys = { "equip", "team", "lineup", "loadout" },
         modes = { "Overall Power", "Synergies" },
-        remoteName = "",
     },
     gears = {
         keys = { "equip", "gear", "bestgear", "gears" },
         modes = { "Best DPS", "Best Defense", "Overall Power", "Role Matched" },
-        remoteName = "",
     },
     pets = {
         keys = { "equip", "pet", "equippet", "pets" },
         modes = { "DPS", "Support", "Defense" },
-        remoteName = "",
     },
 }
 
@@ -444,74 +466,20 @@ local function applyEquip(category)
     local mode = set.modes[modeIndex]
     if not mode then return false end
 
-    local remote = findRemote(set.keys, set.remoteName ~= "" and set.remoteName or CONFIG.equipRemoteName)
+    local remote = findRemote(set.keys, CONFIG.equipRemoteName)
     if not remote or not remote.Parent then return false end
 
-    local ok = pcall(function()
+    return pcall(function()
         if remote:IsA("RemoteFunction") then
             remote:InvokeServer(mode)
         else
             remote:FireServer(mode)
         end
     end)
-
-    return ok
 end
 
 -- ============================================================
--- ANTI AFK
--- ============================================================
-do
-    LP.Idled:Connect(function()
-        if not State.antiAfk then return end
-        pcall(function()
-            VirtualUser:CaptureControllerByClient()
-            VirtualUser:Button2Down(Vector2.new())
-            task.wait(0.1)
-            VirtualUser:Button2Up(Vector2.new())
-        end)
-    end)
-
-    task.spawn(function()
-        while running and gui and gui.Parent do
-            if State.antiAfk then
-                pcall(function()
-                    VirtualUser:CaptureControllerByClient()
-                    VirtualUser:ClickButton1(Vector2.new())
-                end)
-            end
-            task.wait(45)
-        end
-    end)
-end
-
--- ============================================================
--- AUTO RECONNECT
--- ============================================================
-do
-    local function onSelfDrop()
-        if not State.reconnect then return end
-        task.wait(0.6)
-        pcall(function()
-            if #Players:GetPlayers() <= 1 then
-                TeleportService:Teleport(game.PlaceId, LP)
-            else
-                TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
-            end
-        end)
-    end
-
-    Players.PlayerRemoving:Connect(function(p)
-        if p == LP then onSelfDrop() end
-    end)
-
-    LP.AncestryChanged:Connect(function(_, parent)
-        if not parent then onSelfDrop() end
-    end)
-end
-
--- ============================================================
--- RESPONSIVE DIMENSIONS
+-- DIMENSIONS
 -- ============================================================
 local vp = Vector2.new(400, 700)
 do
@@ -524,30 +492,37 @@ local UI_H = math.clamp(math.floor(vp.Y * 0.56), 300, 400)
 local BASE_POS = UDim2.new(0.5, -math.floor(UI_W / 2), 0.5, -math.floor(UI_H / 2))
 
 -- ============================================================
--- UI BUILD
+-- GUI ROOT
 -- ============================================================
-do
-    local parent
-    local ok = pcall(function()
-        parent = cloneref(game:GetService("CoreGui"))
-        local probe = Instance.new("Folder")
-        probe.Parent = parent
-        probe:Destroy()
-    end)
-    if not ok or not parent then parent = LP:WaitForChild("PlayerGui") end
-
-    local old = parent:FindFirstChild("HPX")
-    if old then old:Destroy() end
-
-    gui = new("ScreenGui", {
-        Name = "HPX",
-        ResetOnSpawn = false,
-        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-        IgnoreGuiInset = true,
-        DisplayOrder = 100,
-    }, parent)
+local parent
+local okParent = pcall(function()
+    parent = cloneref(game:GetService("CoreGui"))
+    local probe = Instance.new("Folder")
+    probe.Parent = parent
+    probe:Destroy()
+end)
+if not okParent or not parent then
+    parent = LP:WaitForChild("PlayerGui", 5) or LP:FindFirstChild("PlayerGui")
+end
+if not parent then
+    fatal("gui-parent", "no CoreGui and no PlayerGui")
+    return
 end
 
+local old = parent:FindFirstChild("HPX")
+if old then old:Destroy() end
+
+local gui = new("ScreenGui", {
+    Name = "HPX",
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    IgnoreGuiInset = true,
+    DisplayOrder = 100,
+}, parent)
+
+-- ============================================================
+-- PANEL
+-- ============================================================
 local shadow = new("Frame", {
     Size = UDim2.new(0, UI_W, 0, UI_H),
     Position = UDim2.new(BASE_POS.X.Scale, BASE_POS.X.Offset + 4, BASE_POS.Y.Scale, BASE_POS.Y.Offset + 6),
@@ -594,7 +569,7 @@ new("Frame", {
 
 new("TextLabel", {
     BackgroundTransparency = 1,
-    Position = UDim2.new(0, 22, 0, 8),
+    Position = UDim2.new(0, 22, 0, 6),
     Size = UDim2.new(0, 90, 0, 16),
     Font = Enum.Font.GothamBlack,
     Text = "HPX",
@@ -606,7 +581,7 @@ new("TextLabel", {
 
 new("TextLabel", {
     BackgroundTransparency = 1,
-    Position = UDim2.new(0, 22, 0, 24),
+    Position = UDim2.new(0, 22, 0, 22),
     Size = UDim2.new(0, 150, 0, 12),
     Font = Enum.Font.GothamMedium,
     Text = "anime pixel legends",
@@ -616,9 +591,12 @@ new("TextLabel", {
     ZIndex = 2,
 }, topbar)
 
+local minimized = false
+local setMinimized, toggleMinimize, closeAll
+
 local function barButton(xoff, label, cb)
     local b = new("TextButton", {
-        Position = UDim2.new(1, xoff, 0, 10),
+        Position = UDim2.new(1, xoff, 0, 8),
         Size = UDim2.new(0, 26, 0, 26),
         BackgroundColor3 = C.panel2,
         BorderSizePixel = 0,
@@ -644,9 +622,6 @@ local function barButton(xoff, label, cb)
     onTap(b, cb)
     return b
 end
-
-local minimized = false
-local setMinimized, toggleMinimize, closeAll
 
 local minBtn = barButton(-64, "-", function()
     if toggleMinimize then toggleMinimize() end
@@ -675,7 +650,11 @@ local sidebar = new("Frame", {
     ZIndex = 4,
 }, body)
 new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
-new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 8) }, sidebar)
+new("UIPadding", {
+    PaddingLeft = UDim.new(0, 8),
+    PaddingRight = UDim.new(0, 8),
+    PaddingTop = UDim.new(0, 8),
+}, sidebar)
 
 local content = new("ScrollingFrame", {
     Position = UDim2.new(0, 94, 0, 0),
@@ -685,14 +664,13 @@ local content = new("ScrollingFrame", {
     ScrollBarThickness = 3,
     ScrollBarImageColor3 = C.cyan,
     CanvasSize = UDim2.new(0, 0, 0, 0),
-<｜begin▁of▁sentence｜># ---
-AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
     ScrollingDirection = Enum.ScrollingDirection.Y,
     ZIndex = 1,
 }, body)
 
 -- ============================================================
--- WIDGET COUNTER
+-- WIDGETS
 -- ============================================================
 local order = 0
 local function nextOrder()
@@ -700,10 +678,7 @@ local function nextOrder()
     return order
 end
 
--- ============================================================
--- WIDGETS
--- ============================================================
-local function sectionHeader(parent, title)
+local function sectionHeader(parentFrame, title)
     return new("TextLabel", {
         Size = UDim2.new(1, 0, 0, 14),
         BackgroundTransparency = 1,
@@ -713,22 +688,23 @@ local function sectionHeader(parent, title)
         TextSize = 9,
         TextXAlignment = Enum.TextXAlignment.Left,
         LayoutOrder = nextOrder(),
-    }, parent)
+    }, parentFrame)
 end
 
-local function toggleRow(parent, label, sublabel, initial, onChange)
+local function toggleRow(parentFrame, label, sublabel, initial, onChange)
+    local hasSub = sublabel ~= nil and sublabel ~= ""
     local row = new("Frame", {
-        Size = UDim2.new(1, 0, 0, sublabel and 38 or 32),
+        Size = UDim2.new(1, 0, 0, hasSub and 38 or 32),
         BackgroundColor3 = C.panel,
         BorderSizePixel = 0,
         LayoutOrder = nextOrder(),
-    }, parent)
+    }, parentFrame)
     corner(row, 9)
     stroke(row, C.stroke, 1)
 
     new("TextLabel", {
         BackgroundTransparency = 1,
-        Position = UDim2.new(0, 10, 0, sublabel and 5 or 7),
+        Position = UDim2.new(0, 10, 0, hasSub and 5 or 7),
         Size = UDim2.new(1, -70, 0, 15),
         Font = Enum.Font.GothamMedium,
         Text = label,
@@ -737,7 +713,7 @@ local function toggleRow(parent, label, sublabel, initial, onChange)
         TextXAlignment = Enum.TextXAlignment.Left,
     }, row)
 
-    if sublabel then
+    if hasSub then
         new("TextLabel", {
             BackgroundTransparency = 1,
             Position = UDim2.new(0, 10, 0, 20),
@@ -798,7 +774,7 @@ local function toggleRow(parent, label, sublabel, initial, onChange)
     return { set = set, value = function() return value end, row = row }
 end
 
-local function dropdownRow(parent, label, options, index, onChange)
+local function dropdownRow(parentFrame, label, options, index, onChange)
     local ROW_H = 32
     local OPT_H = 26
     local open = false
@@ -810,7 +786,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         BorderSizePixel = 0,
         ClipsDescendants = true,
         LayoutOrder = nextOrder(),
-    }, parent)
+    }, parentFrame)
     corner(box, 9)
     stroke(box, C.stroke, 1)
 
@@ -819,7 +795,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         BackgroundTransparency = 1,
         Text = "",
         Active = true,
-        ZIndex = 2,
+        ZIndex = 4,
     }, box)
 
     new("TextLabel", {
@@ -831,6 +807,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         TextColor3 = C.text,
         TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 2,
     }, box)
 
     local valueLbl = new("TextLabel", {
@@ -842,6 +819,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         TextColor3 = C.cyan,
         TextSize = 11,
         TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 2,
     }, box)
 
     local arrow = new("TextLabel", {
@@ -852,6 +830,7 @@ local function dropdownRow(parent, label, options, index, onChange)
         Text = "v",
         TextColor3 = C.sub,
         TextSize = 12,
+        ZIndex = 2,
     }, box)
 
     local optFrame = new("Frame", {
@@ -859,9 +838,8 @@ local function dropdownRow(parent, label, options, index, onChange)
         Size = UDim2.new(1, 0, 0, #options * OPT_H),
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
+        ZIndex = 5,
     }, box)
-
-    local optionButtons = {}
 
     local function collapse()
         open = false
@@ -892,7 +870,7 @@ local function dropdownRow(parent, label, options, index, onChange)
             TextColor3 = C.text,
             TextSize = 11,
             TextXAlignment = Enum.TextXAlignment.Left,
-            ZIndex = 3,
+            ZIndex = 6,
         }, optFrame)
 
         b.MouseEnter:Connect(function()
@@ -907,7 +885,6 @@ local function dropdownRow(parent, label, options, index, onChange)
             collapse()
             if onChange then onChange(i, opt) end
         end)
-        optionButtons[i] = b
     end
 
     onTap(head, function()
@@ -944,6 +921,7 @@ local function makePage(id)
         BackgroundTransparency = 1,
         BorderSizePixel = 0,
         Visible = false,
+        ZIndex = 2,
     }, content)
     new("UIListLayout", { Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder }, page)
     pages[id] = page
@@ -978,6 +956,8 @@ local function selectCategory(id)
             end)
         end
     end
+
+    pcall(function() content.CanvasPosition = Vector2.new(0, 0) end)
 end
 
 for _, cat in ipairs(CATEGORIES) do
@@ -1011,12 +991,11 @@ for _, cat in ipairs(CATEGORIES) do
     b.bar = bar
 
     onTap(b, function() selectCategory(cat.id) end)
-
     navButtons[cat.id] = b
 end
 
 -- ============================================================
--- PAGE · TEAMS
+-- PAGE: TEAMS
 -- ============================================================
 do
     local p = pages.teams
@@ -1026,7 +1005,7 @@ do
         State.teams.auto = v
     end)
 
-    UI.teamMode = dropdownRow(p, "Mode", { "Overall Power", "Synergies" }, 1, function(i, opt)
+    UI.teamMode = dropdownRow(p, "Mode", { "Overall Power", "Synergies" }, 1, function(i)
         State.teams.mode = i
     end)
 
@@ -1046,13 +1025,13 @@ do
 end
 
 -- ============================================================
--- PAGE · SUMMON & LUCK
+-- PAGE: SUMMON & LUCK
 -- ============================================================
 do
     local p = pages.summon
     sectionHeader(p, "Auto Summon")
 
-    UI.summonToggle = toggleRow(p, "Auto Summon", "fires the summon remote on a timer", false, function(v)
+    UI.summonToggle = toggleRow(p, "Auto Summon", "replays your last manual summon", false, function(v)
         State.summon.auto = v
     end)
 
@@ -1060,13 +1039,13 @@ do
         State.summon.count = ({ 1, 10, 50 })[i]
     end)
 
-    UI.summonBanner = dropdownRow(p, "Banner", { "Normal", "Gold", "Diamond" }, 1, function(i, opt)
+    UI.summonBanner = dropdownRow(p, "Banner", { "Normal", "Gold", "Diamond" }, 1, function(i)
         State.summon.banner = i
     end)
 
     sectionHeader(p, "Enhanced Luck")
 
-    UI.luckSummon = toggleRow(p, "Fighter Summons", "Mythic · Secret · Divine", true, function(v) State.luck.summonFighter = v end)
+    UI.luckSummon = toggleRow(p, "Fighter Summons", "Mythic - Secret - Divine", true, function(v) State.luck.summonFighter = v end)
     UI.luckPet    = toggleRow(p, "Pet Eggs", "", false, function(v) State.luck.petEgg = v end)
     UI.luckBeast  = toggleRow(p, "Beast Eggs", "", false, function(v) State.luck.beastEgg = v end)
     UI.luckStory  = toggleRow(p, "Story Mode Item Drops", "", false, function(v) State.luck.storyDrop = v end)
@@ -1081,7 +1060,7 @@ do
 end
 
 -- ============================================================
--- PAGE · GEARS
+-- PAGE: GEARS
 -- ============================================================
 do
     local p = pages.gears
@@ -1111,7 +1090,7 @@ do
 end
 
 -- ============================================================
--- PAGE · PETS
+-- PAGE: PETS
 -- ============================================================
 do
     local p = pages.pets
@@ -1141,13 +1120,13 @@ do
 end
 
 -- ============================================================
--- DRAG STATE (shared with setMinimized)
+-- DRAG STATE
 -- ============================================================
-local orbPos = nil      -- last dragged orb position (screen space)
-local mainMoved = false -- panel moved since last minimize
+local orbPos = nil
+local mainMoved = false
 
 -- ============================================================
--- DRAG (topbar) — never steals taps aimed at controls
+-- TOPBAR DRAG (ignores touches that land on buttons)
 -- ============================================================
 do
     local dragging, dragStart, startMain, startShadow = false, nil, nil, nil
@@ -1157,7 +1136,6 @@ do
         if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then
             return
         end
-        -- do not start a drag when the touch landed on a button
         if input.Target and isControl(input.Target, topbar) then return end
 
         dragging = true
@@ -1194,7 +1172,7 @@ do
 end
 
 -- ============================================================
--- FLOATING ORB · stylized HPX
+-- FLOATING ORB
 -- ============================================================
 local ORB = 58
 
@@ -1224,7 +1202,6 @@ local orbGlow = new("Frame", {
 }, orb)
 corner(orbGlow, (ORB + 12) / 2)
 
--- diagonal slash accents
 for _, spec in ipairs({
     { x = 0.72, rot = 35, w = 0.10, h = 0.42 },
     { x = 0.18, rot = 35, w = 0.10, h = 0.42 },
@@ -1288,7 +1265,7 @@ setMinimized = function(v)
 end
 
 toggleMinimize = function()
-    if setMinimized then setMinimized(not minimized) end
+    setMinimized(not minimized)
 end
 
 closeAll = function()
@@ -1298,10 +1275,15 @@ closeAll = function()
     State.pets.auto = false
     running = false
     pcall(removeNamecall)
+    genv.HPX_RUNNING = false
     if gui then gui:Destroy() end
 end
 
--- orb drag + tap
+genv.HPX_DESTROY = closeAll
+
+-- ============================================================
+-- ORB DRAG + TAP
+-- ============================================================
 do
     local dragging, dragStart, startPos, moved = false, nil, nil, 0
 
@@ -1321,9 +1303,7 @@ do
                 or input.UserInputState == Enum.UserInputState.Cancel then
                 dragging = false
                 if conn then conn:Disconnect() end
-                if moved < 10 then
-                    if setMinimized then setMinimized(false) end
-                end
+                if moved < 10 then setMinimized(false) end
             end
         end)
     end)
@@ -1344,7 +1324,63 @@ do
 end
 
 -- ============================================================
--- AUTOMATION LOOPS
+-- ANTI AFK (starts after gui exists)
+-- ============================================================
+pcall(function()
+    if VirtualUser and LP.Idled then
+        LP.Idled:Connect(function()
+            if not State.antiAfk then return end
+            pcall(function()
+                VirtualUser:CaptureControllerByClient()
+                VirtualUser:Button2Down(Vector2.new())
+                task.wait(0.1)
+                VirtualUser:Button2Up(Vector2.new())
+            end)
+        end)
+    end
+
+    task.spawn(function()
+        while running and gui and gui.Parent do
+            if State.antiAfk and VirtualUser then
+                pcall(function()
+                    VirtualUser:CaptureControllerByClient()
+                    VirtualUser:ClickButton1(Vector2.new())
+                end)
+            end
+            task.wait(45)
+        end
+    end)
+end)
+
+-- ============================================================
+-- AUTO RECONNECT
+-- ============================================================
+pcall(function()
+    if not TeleportService then return end
+
+    local function onSelfDrop()
+        if not State.reconnect then return end
+        task.wait(0.6)
+        pcall(function()
+            if #Players:GetPlayers() <= 1 then
+                TeleportService:Teleport(game.PlaceId, LP)
+            else
+                TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
+            end
+        end)
+    end
+
+    Players.PlayerRemoving:Connect(function(p)
+        if p == LP then onSelfDrop() end
+    end)
+
+    LP.AncestryChanged:Connect(function(_, p)
+        if not p then onSelfDrop() end
+    end)
+end)
+
+-- ============================================================
+-- AUTOMATION LOOP
 -- ============================================================
 task.spawn(function()
     local elapsed = 0
@@ -1354,8 +1390,7 @@ task.spawn(function()
         elapsed = elapsed + 0.5
 
         if State.summon.auto and elapsed >= CONFIG.autoSummonInterval then
-            local banner = BANNERS[State.summon.banner] or "Normal"
-            fireSummon(State.summon.count, banner)
+            fireSummon()
             elapsed = 0
         end
 
@@ -1370,15 +1405,30 @@ task.spawn(function()
 end)
 
 -- ============================================================
--- BOOT
+-- BOOT FINISH
 -- ============================================================
-pcall(installNamecall)
+selectCategory("teams")
 
 pcall(function()
     UI.summonCount.set(1, true)
     UI.summonBanner.set(1, true)
 end)
 
-pcall(function()
-    selectCategory("teams")
+task.spawn(function()
+    pcall(installNamecall)
 end)
+
+end -- boot
+
+-- ============================================================
+-- RUN
+-- ============================================================
+local ok, err = xpcall(boot, function(e)
+    local tb = ""
+    pcall(function() tb = debug.traceback("", 2) end)
+    return tostring(e) .. "\n" .. tb
+end)
+
+if not ok then
+    fatal("boot", err)
+end
