@@ -2,7 +2,7 @@
 --[[
     HPX - Anime Pixel Legends
     Delta Executor (Android) - deep canvas + cyan accents
-    olliE bench build - v1.3 (hardened)
+    olliE bench build - v1.5 (bar-field fix + per-page fault isolation)
 ]]
 
 -- ============================================================
@@ -14,6 +14,7 @@ local CONFIG = {
     autoSummonInterval = 0.9,
     equipInterval      = 2.5,
     scanCap            = 40000,
+    remoteCacheSecs    = 5,
     spoofProbability   = 1,
     spoofFactor        = 10,
     luckHook           = true,  -- set false if the executor crashes on start
@@ -23,11 +24,11 @@ local CONFIG = {
 -- SAFE GLOBALS
 -- ============================================================
 local genv = (getgenv and getgenv()) or _G
-local cloneref         = cloneref or function(o) return o end
-local newcclosure      = newcclosure or function(f) return f end
-local hookmetamethod_  = rawget(genv, "hookmetamethod") or hookmetamethod
+local cloneref           = cloneref or function(o) return o end
+local newcclosure        = newcclosure or function(f) return f end
+local hookmetamethod_    = rawget(genv, "hookmetamethod") or hookmetamethod
 local getnamecallmethod_ = rawget(genv, "getnamecallmethod") or getnamecallmethod
-local checkcaller_     = rawget(genv, "checkcaller") or checkcaller
+local checkcaller_       = rawget(genv, "checkcaller") or checkcaller
 
 local function svc(name)
     local ok, s = pcall(function() return game:GetService(name) end)
@@ -41,7 +42,6 @@ local TweenService      = svc("TweenService")
 local UserInputService  = svc("UserInputService")
 local TeleportService   = svc("TeleportService")
 local VirtualUser       = svc("VirtualUser")
-local RunService        = svc("RunService")
 
 local LP = Players and Players.LocalPlayer
 local waited = 0
@@ -52,7 +52,7 @@ while not LP and waited < 10 do
 end
 
 -- ============================================================
--- VISIBLE ERROR REPORT (instead of silent nothing)
+-- VISIBLE ERROR REPORT
 -- ============================================================
 local function fatal(stage, err)
     pcall(function() warn("[HPX] " .. tostring(stage) .. " -> " .. tostring(err)) end)
@@ -67,7 +67,7 @@ local function fatal(stage, err)
         sg.ResetOnSpawn = false
         sg.Parent = pg
         local f = Instance.new("TextLabel")
-        f.Size = UDim2.new(1, -24, 0, 150)
+        f.Size = UDim2.new(1, -24, 0, 170)
         f.Position = UDim2.new(0, 12, 0, 12)
         f.BackgroundColor3 = Color3.fromRGB(70, 8, 8)
         f.BorderSizePixel = 0
@@ -87,7 +87,6 @@ if not LP then
     return
 end
 
--- kill previous instance
 pcall(function()
     if genv.HPX_DESTROY then genv.HPX_DESTROY() end
 end)
@@ -112,14 +111,16 @@ local C = {
 }
 
 -- ============================================================
--- BOOT (everything runs inside xpcall so errors are visible)
+-- BOOT
 -- ============================================================
 local function boot()
 
 local function new(class, props, parent)
     local inst = Instance.new(class)
-    for k, v in pairs(props) do
-        pcall(function() inst[k] = v end)
+    if props then
+        for k, v in pairs(props) do
+            pcall(function() inst[k] = v end)
+        end
     end
     if parent then inst.Parent = parent end
     return inst
@@ -170,6 +171,17 @@ local function isControl(target, stopAt)
     return false
 end
 
+-- fault isolation: a broken section must never blank the whole panel
+local buildErrors = {}
+local function build(name, fn)
+    local ok, err = pcall(fn)
+    if not ok then
+        buildErrors[#buildErrors + 1] = name .. ": " .. tostring(err)
+        pcall(function() warn("[HPX] section '" .. name .. "' failed: " .. tostring(err)) end)
+    end
+    return ok
+end
+
 -- ============================================================
 -- STATE
 -- ============================================================
@@ -196,7 +208,7 @@ local running = true
 local UI = {}
 
 -- ============================================================
--- REMOTE DISCOVERY
+-- REMOTE DISCOVERY (cached)
 -- ============================================================
 local function isRemote(inst)
     return inst:IsA("RemoteEvent")
@@ -204,7 +216,14 @@ local function isRemote(inst)
         or inst:IsA("UnreliableRemoteEvent")
 end
 
+local remoteCache, remoteCacheAt = nil, 0
+
 local function allRemotes()
+    local now = os.clock()
+    if remoteCache and (now - remoteCacheAt) < CONFIG.remoteCacheSecs then
+        return remoteCache
+    end
+
     local list = {}
     local roots = { ReplicatedStorage, workspace, LP }
     for _, root in ipairs(roots) do
@@ -220,6 +239,9 @@ local function allRemotes()
             end
         end
     end
+
+    remoteCache = list
+    remoteCacheAt = now
     return list
 end
 
@@ -427,8 +449,6 @@ end
 -- ============================================================
 -- AUTO SUMMON
 -- ============================================================
-local BANNERS = { "Normal", "Gold", "Diamond" }
-
 local function fireSummon()
     local remote = findRemote(SUMMON_KEYS, CONFIG.summonRemoteName)
     if not remote or not remote.Parent then return false end
@@ -490,6 +510,7 @@ end
 local UI_W = math.clamp(math.floor(vp.X * 0.88), 300, 360)
 local UI_H = math.clamp(math.floor(vp.Y * 0.56), 300, 400)
 local BASE_POS = UDim2.new(0.5, -math.floor(UI_W / 2), 0.5, -math.floor(UI_H / 2))
+local STATUSBAR_H = 18
 
 -- ============================================================
 -- GUI ROOT
@@ -509,8 +530,8 @@ if not parent then
     return
 end
 
-local old = parent:FindFirstChild("HPX")
-if old then old:Destroy() end
+local oldGui = parent:FindFirstChild("HPX")
+if oldGui then oldGui:Destroy() end
 
 local gui = new("ScreenGui", {
     Name = "HPX",
@@ -623,21 +644,23 @@ local function barButton(xoff, label, cb)
     return b
 end
 
-local minBtn = barButton(-64, "-", function()
-    if toggleMinimize then toggleMinimize() end
-end)
+build("topbar-buttons", function()
+    barButton(-64, "-", function()
+        if toggleMinimize then toggleMinimize() end
+    end)
 
-local closeBtn = barButton(-34, "x", function()
-    if closeAll then closeAll() end
+    local closeBtn = barButton(-34, "x", function()
+        if closeAll then closeAll() end
+    end)
+    closeBtn.TextColor3 = C.warn
 end)
-closeBtn.TextColor3 = C.warn
 
 -- ============================================================
 -- BODY
 -- ============================================================
 local body = new("Frame", {
     Position = UDim2.new(0, 0, 0, 42),
-    Size = UDim2.new(1, 0, 1, -42),
+    Size = UDim2.new(1, 0, 1, -(42 + STATUSBAR_H)),
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
     ZIndex = 2,
@@ -669,6 +692,44 @@ local content = new("ScrollingFrame", {
     ZIndex = 1,
 }, body)
 
+-- status strip
+local statusBar = new("Frame", {
+    Position = UDim2.new(0, 0, 1, -STATUSBAR_H),
+    Size = UDim2.new(1, 0, 0, STATUSBAR_H),
+    BackgroundColor3 = C.panel,
+    BorderSizePixel = 0,
+    ZIndex = 6,
+}, main)
+corner(statusBar, 12)
+
+local statusDot = new("Frame", {
+    Position = UDim2.new(0, 12, 0.5, -3),
+    Size = UDim2.new(0, 6, 0, 6),
+    BackgroundColor3 = C.green,
+    BorderSizePixel = 0,
+    ZIndex = 2,
+}, statusBar)
+corner(statusDot, 3)
+
+local statusLbl = new("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.new(0, 24, 0, 0),
+    Size = UDim2.new(1, -34, 1, 0),
+    Font = Enum.Font.Gotham,
+    Text = "ready",
+    TextColor3 = C.sub,
+    TextSize = 9,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 2,
+}, statusBar)
+
+local function setStatus(txt, bad)
+    pcall(function()
+        statusLbl.Text = tostring(txt)
+        statusDot.BackgroundColor3 = bad and C.warn or C.green
+    end)
+end
+
 -- ============================================================
 -- WIDGETS
 -- ============================================================
@@ -687,6 +748,21 @@ local function sectionHeader(parentFrame, title)
         TextColor3 = C.sub,
         TextSize = 9,
         TextXAlignment = Enum.TextXAlignment.Left,
+        LayoutOrder = nextOrder(),
+    }, parentFrame)
+end
+
+local function noteLabel(parentFrame, text, h)
+    return new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, h or 30),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        Text = text,
+        TextColor3 = C.sub,
+        TextSize = 9,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
         LayoutOrder = nextOrder(),
     }, parentFrame)
 end
@@ -928,12 +1004,15 @@ local function makePage(id)
     return page
 end
 
-for _, cat in ipairs(CATEGORIES) do makePage(cat.id) end
+build("pages", function()
+    for _, cat in ipairs(CATEGORIES) do makePage(cat.id) end
+end)
 
 -- ============================================================
--- SIDEBAR NAV
+-- SIDEBAR NAV (navBars table - instances reject custom fields)
 -- ============================================================
 local navButtons = {}
+local navBars = {}
 
 local function selectCategory(id)
     State.category = id
@@ -950,55 +1029,62 @@ local function selectCategory(id)
             pcall(function()
                 btn.BackgroundColor3 = active and C.raised or C.panel
                 btn.TextColor3 = active and C.cyan or C.sub
-                if btn.bar then
-                    btn.bar.BackgroundTransparency = active and 0 or 1
-                end
             end)
+            local bar = navBars[cid]
+            if bar and bar.Parent then
+                pcall(function()
+                    bar.BackgroundTransparency = active and 0 or 1
+                end)
+            end
         end
     end
 
     pcall(function() content.CanvasPosition = Vector2.new(0, 0) end)
 end
 
-for _, cat in ipairs(CATEGORIES) do
-    local b = new("TextButton", {
-        Size = UDim2.new(1, 0, 0, 38),
-        BackgroundColor3 = C.panel,
-        BorderSizePixel = 0,
-        AutoButtonColor = false,
-        Active = true,
-        Selectable = true,
-        Font = Enum.Font.GothamBold,
-        Text = cat.label,
-        TextColor3 = C.sub,
-        TextSize = 10,
-        TextWrapped = true,
-        ZIndex = 10,
-        LayoutOrder = nextOrder(),
-    }, sidebar)
-    corner(b, 9)
-    stroke(b, C.stroke, 1)
+build("sidebar-nav", function()
+    for _, cat in ipairs(CATEGORIES) do
+        local b = new("TextButton", {
+            Size = UDim2.new(1, 0, 0, 38),
+            BackgroundColor3 = C.panel,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Active = true,
+            Selectable = true,
+            Font = Enum.Font.GothamBold,
+            Text = cat.label,
+            TextColor3 = C.sub,
+            TextSize = 10,
+            TextWrapped = true,
+            ZIndex = 10,
+            LayoutOrder = nextOrder(),
+        }, sidebar)
+        corner(b, 9)
+        stroke(b, C.stroke, 1)
 
-    local bar = new("Frame", {
-        Size = UDim2.new(0, 3, 0, 24),
-        Position = UDim2.new(0, 0, 0.5, -12),
-        BackgroundColor3 = C.cyan,
-        BorderSizePixel = 0,
-        BackgroundTransparency = 1,
-        ZIndex = 11,
-    }, b)
-    corner(bar, 2)
-    b.bar = bar
+        local bar = new("Frame", {
+            Size = UDim2.new(0, 3, 0, 24),
+            Position = UDim2.new(0, 0, 0.5, -12),
+            BackgroundColor3 = C.cyan,
+            BorderSizePixel = 0,
+            BackgroundTransparency = 1,
+            ZIndex = 11,
+        }, b)
+        corner(bar, 2)
 
-    onTap(b, function() selectCategory(cat.id) end)
-    navButtons[cat.id] = b
-end
+        navBars[cat.id] = bar
+        navButtons[cat.id] = b
+        onTap(b, function() selectCategory(cat.id) end)
+    end
+end)
 
 -- ============================================================
 -- PAGE: TEAMS
 -- ============================================================
-do
+build("page-teams", function()
     local p = pages.teams
+    if not p then return end
+
     sectionHeader(p, "Auto Equip Best Team")
 
     UI.teamToggle = toggleRow(p, "Auto Equip Best Team", "equips on a timer while on", false, function(v)
@@ -1010,25 +1096,16 @@ do
     end)
 
     sectionHeader(p, "Notes")
-    new("TextLabel", {
-        Size = UDim2.new(1, 0, 0, 30),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.Gotham,
-        Text = "Overall Power ranks fighters by raw power score. Synergies weights fighters that complement each other.",
-        TextColor3 = C.sub,
-        TextSize = 9,
-        TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        LayoutOrder = nextOrder(),
-    }, p)
-end
+    noteLabel(p, "Overall Power ranks fighters by raw power score. Synergies weights fighters that complement each other.")
+end)
 
 -- ============================================================
 -- PAGE: SUMMON & LUCK
 -- ============================================================
-do
+build("page-summon", function()
     local p = pages.summon
+    if not p then return end
+
     sectionHeader(p, "Auto Summon")
 
     UI.summonToggle = toggleRow(p, "Auto Summon", "replays your last manual summon", false, function(v)
@@ -1057,13 +1134,15 @@ do
 
     UI.antiAfk = toggleRow(p, "Anti AFK", "nudges the client every 45s", true, function(v) State.antiAfk = v end)
     UI.reconnect = toggleRow(p, "Auto Reconnect", "rejoins on disconnect", true, function(v) State.reconnect = v end)
-end
+end)
 
 -- ============================================================
 -- PAGE: GEARS
 -- ============================================================
-do
+build("page-gears", function()
     local p = pages.gears
+    if not p then return end
+
     sectionHeader(p, "Auto Equip Best Gears")
 
     UI.gearToggle = toggleRow(p, "Auto Equip Best Gears", "equips on a timer while on", false, function(v)
@@ -1075,25 +1154,16 @@ do
     end)
 
     sectionHeader(p, "Notes")
-    new("TextLabel", {
-        Size = UDim2.new(1, 0, 0, 30),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.Gotham,
-        Text = "Role Matched pairs gears to each fighter's role - DPS to attackers, Defense to tanks, Support to healers.",
-        TextColor3 = C.sub,
-        TextSize = 9,
-        TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        LayoutOrder = nextOrder(),
-    }, p)
-end
+    noteLabel(p, "Role Matched pairs gears to each fighter's role - DPS to attackers, Defense to tanks, Support to healers.")
+end)
 
 -- ============================================================
 -- PAGE: PETS
 -- ============================================================
-do
+build("page-pets", function()
     local p = pages.pets
+    if not p then return end
+
     sectionHeader(p, "Auto Equip Best Pets")
 
     UI.petToggle = toggleRow(p, "Auto Equip Best Pets", "equips on a timer while on", false, function(v)
@@ -1105,19 +1175,8 @@ do
     end)
 
     sectionHeader(p, "Notes")
-    new("TextLabel", {
-        Size = UDim2.new(1, 0, 0, 30),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.Gotham,
-        Text = "DPS prioritises damage pets, Support prioritises buffs and heals, Defense prioritises tanks.",
-        TextColor3 = C.sub,
-        TextSize = 9,
-        TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        LayoutOrder = nextOrder(),
-    }, p)
-end
+    noteLabel(p, "DPS prioritises damage pets, Support prioritises buffs and heals, Defense prioritises tanks.")
+end)
 
 -- ============================================================
 -- DRAG STATE
@@ -1126,9 +1185,9 @@ local orbPos = nil
 local mainMoved = false
 
 -- ============================================================
--- TOPBAR DRAG (ignores touches that land on buttons)
+-- TOPBAR DRAG
 -- ============================================================
-do
+build("topbar-drag", function()
     local dragging, dragStart, startMain, startShadow = false, nil, nil, nil
 
     topbar.InputBegan:Connect(function(input)
@@ -1169,72 +1228,75 @@ do
         )
         mainMoved = true
     end)
-end
+end)
 
 -- ============================================================
 -- FLOATING ORB
 -- ============================================================
 local ORB = 58
+local orb, orbGlow
 
-local orb = new("TextButton", {
-    Size = UDim2.new(0, ORB, 0, ORB),
-    Position = UDim2.new(0.5, -math.floor(ORB / 2), 0.5, -math.floor(ORB / 2)),
-    BackgroundColor3 = C.canvas,
-    BorderSizePixel = 0,
-    AutoButtonColor = false,
-    Active = true,
-    Text = "",
-    Visible = false,
-    ZIndex = 30,
-    ClipsDescendants = true,
-}, gui)
-corner(orb, ORB / 2)
-stroke(orb, C.cyan, 2)
-
-local orbGlow = new("Frame", {
-    Size = UDim2.new(0, ORB + 12, 0, ORB + 12),
-    Position = UDim2.new(0, -6, 0, -6),
-    BackgroundColor3 = C.cyan,
-    BackgroundTransparency = 0.84,
-    BorderSizePixel = 0,
-    Visible = false,
-    ZIndex = 29,
-}, orb)
-corner(orbGlow, (ORB + 12) / 2)
-
-for _, spec in ipairs({
-    { x = 0.72, rot = 35, w = 0.10, h = 0.42 },
-    { x = 0.18, rot = 35, w = 0.10, h = 0.42 },
-}) do
-    new("Frame", {
-        Size = UDim2.new(spec.w, 0, spec.h, 0),
-        Position = UDim2.new(spec.x, 0, 0.29, 0),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        BackgroundColor3 = C.cyan,
-        BackgroundTransparency = 0.82,
+build("orb", function()
+    orb = new("TextButton", {
+        Size = UDim2.new(0, ORB, 0, ORB),
+        Position = UDim2.new(0.5, -math.floor(ORB / 2), 0.5, -math.floor(ORB / 2)),
+        BackgroundColor3 = C.canvas,
         BorderSizePixel = 0,
-        Rotation = spec.rot,
-        ZIndex = 1,
+        AutoButtonColor = false,
+        Active = true,
+        Text = "",
+        Visible = false,
+        ZIndex = 30,
+        ClipsDescendants = true,
+    }, gui)
+    corner(orb, ORB / 2)
+    stroke(orb, C.cyan, 2)
+
+    orbGlow = new("Frame", {
+        Size = UDim2.new(0, ORB + 12, 0, ORB + 12),
+        Position = UDim2.new(0, -6, 0, -6),
+        BackgroundColor3 = C.cyan,
+        BackgroundTransparency = 0.84,
+        BorderSizePixel = 0,
+        Visible = false,
+        ZIndex = 29,
     }, orb)
-end
+    corner(orbGlow, (ORB + 12) / 2)
 
-new("TextLabel", {
-    BackgroundTransparency = 1,
-    Size = UDim2.new(1, 0, 1, 0),
-    Font = Enum.Font.GothamBlack,
-    Text = "HPX",
-    TextColor3 = C.cyan,
-    TextSize = 14,
-    ZIndex = 3,
-}, orb)
+    for _, spec in ipairs({
+        { x = 0.72, rot = 35, w = 0.10, h = 0.42 },
+        { x = 0.18, rot = 35, w = 0.10, h = 0.42 },
+    }) do
+        new("Frame", {
+            Size = UDim2.new(spec.w, 0, spec.h, 0),
+            Position = UDim2.new(spec.x, 0, 0.29, 0),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundColor3 = C.cyan,
+            BackgroundTransparency = 0.82,
+            BorderSizePixel = 0,
+            Rotation = spec.rot,
+            ZIndex = 1,
+        }, orb)
+    end
 
-new("Frame", {
-    Size = UDim2.new(0, 26, 0, 1),
-    Position = UDim2.new(0.5, -13, 0.68, 0),
-    BackgroundColor3 = C.cyan,
-    BorderSizePixel = 0,
-    ZIndex = 3,
-}, orb)
+    new("TextLabel", {
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 1, 0),
+        Font = Enum.Font.GothamBlack,
+        Text = "HPX",
+        TextColor3 = C.cyan,
+        TextSize = 14,
+        ZIndex = 3,
+    }, orb)
+
+    new("Frame", {
+        Size = UDim2.new(0, 26, 0, 1),
+        Position = UDim2.new(0.5, -13, 0.68, 0),
+        BackgroundColor3 = C.cyan,
+        BorderSizePixel = 0,
+        ZIndex = 3,
+    }, orb)
+end)
 
 -- ============================================================
 -- MINIMIZE / CLOSE
@@ -1243,15 +1305,15 @@ setMinimized = function(v)
     minimized = v
     main.Visible = not v
     shadow.Visible = not v
-    orb.Visible = v
-    orbGlow.Visible = v
+    if orb then orb.Visible = v end
+    if orbGlow then orbGlow.Visible = v end
 
-    if v then
+    if v and orb then
         if (not orbPos) or mainMoved then
             local abs = main.AbsolutePosition
             orbPos = Vector2.new(
-                math.clamp(abs.X + UI_W - ORB, 4, vp.X - ORB - 4),
-                math.clamp(abs.Y, 4, vp.Y - ORB - 4)
+                math.clamp(abs.X + UI_W - ORB, 4, math.max(4, vp.X - ORB - 4)),
+                math.clamp(abs.Y, 4, math.max(4, vp.Y - ORB - 4))
             )
             mainMoved = false
         end
@@ -1284,7 +1346,8 @@ genv.HPX_DESTROY = closeAll
 -- ============================================================
 -- ORB DRAG + TAP
 -- ============================================================
-do
+build("orb-input", function()
+    if not orb then return end
     local dragging, dragStart, startPos, moved = false, nil, nil, 0
 
     orb.InputBegan:Connect(function(input)
@@ -1315,18 +1378,18 @@ do
 
         local delta = input.Position - dragStart
         moved = math.abs(delta.X) + math.abs(delta.Y)
-        local nx = math.clamp(startPos.X.Offset + delta.X, 4, vp.X - ORB - 4)
-        local ny = math.clamp(startPos.Y.Offset + delta.Y, 4, vp.Y - ORB - 4)
+        local nx = math.clamp(startPos.X.Offset + delta.X, 4, math.max(4, vp.X - ORB - 4))
+        local ny = math.clamp(startPos.Y.Offset + delta.Y, 4, math.max(4, vp.Y - ORB - 4))
         orb.Position = UDim2.new(0, nx, 0, ny)
         orbPos = Vector2.new(nx, ny)
         mainMoved = false
     end)
-end
+end)
 
 -- ============================================================
--- ANTI AFK (starts after gui exists)
+-- ANTI AFK
 -- ============================================================
-pcall(function()
+build("anti-afk", function()
     if VirtualUser and LP.Idled then
         LP.Idled:Connect(function()
             if not State.antiAfk then return end
@@ -1355,7 +1418,7 @@ end)
 -- ============================================================
 -- AUTO RECONNECT
 -- ============================================================
-pcall(function()
+build("reconnect", function()
     if not TeleportService then return end
 
     local function onSelfDrop()
@@ -1382,37 +1445,48 @@ end)
 -- ============================================================
 -- AUTOMATION LOOP
 -- ============================================================
-task.spawn(function()
-    local elapsed = 0
-    local ticks = 0
-    while running and gui and gui.Parent do
-        ticks = ticks + 1
-        elapsed = elapsed + 0.5
+build("automation", function()
+    task.spawn(function()
+        local elapsed = 0
+        local ticks = 0
+        while running and gui and gui.Parent do
+            ticks = ticks + 1
+            elapsed = elapsed + 0.5
 
-        if State.summon.auto and elapsed >= CONFIG.autoSummonInterval then
-            fireSummon()
-            elapsed = 0
+            if State.summon.auto and elapsed >= CONFIG.autoSummonInterval then
+                fireSummon()
+                elapsed = 0
+            end
+
+            if ticks % 5 == 0 then
+                if State.teams.auto then applyEquip("teams") end
+                if State.gears.auto then applyEquip("gears") end
+                if State.pets.auto  then applyEquip("pets")  end
+            end
+
+            task.wait(0.5)
         end
-
-        if ticks % 5 == 0 then
-            if State.teams.auto then applyEquip("teams") end
-            if State.gears.auto then applyEquip("gears") end
-            if State.pets.auto  then applyEquip("pets")  end
-        end
-
-        task.wait(0.5)
-    end
+    end)
 end)
 
 -- ============================================================
 -- BOOT FINISH
 -- ============================================================
-selectCategory("teams")
-
-pcall(function()
-    UI.summonCount.set(1, true)
-    UI.summonBanner.set(1, true)
+build("select-default", function()
+    selectCategory("teams")
 end)
+
+build("dropdown-defaults", function()
+    if UI.summonCount then UI.summonCount.set(1, true) end
+    if UI.summonBanner then UI.summonBanner.set(1, true) end
+end)
+
+if #buildErrors > 0 then
+    setStatus("partial: " .. tostring(#buildErrors) .. " section(s) failed", true)
+    warn("[HPX] " .. table.concat(buildErrors, " | "))
+else
+    setStatus("ready - " .. tostring(#allRemotes()) .. " remotes found")
+end
 
 task.spawn(function()
     pcall(installNamecall)
